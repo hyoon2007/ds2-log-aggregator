@@ -1,0 +1,253 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "environment",
+    "profile",
+    "stream",
+    "path",
+    "bucket",
+    "endpoint",
+    "signingRegion",
+    "forcePathStyle",
+    "storageClass",
+    "pvcGiB",
+    "bufferBytes",
+    "batchBytes",
+    "batchSeconds",
+    "requestsPerSecond",
+    "concurrency",
+    "nodeSelector",
+    "resources",
+    "basicSecret",
+    "s3Secret",
+    "tlsSecret",
+    "nodeBalancerThrottle"
+  ],
+  "properties": {
+    "environment": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+    },
+    "profile": {
+      "enum": [
+        "fixed"
+      ]
+    },
+    "receiverEnabled": {
+      "type": "boolean"
+    },
+    "serviceType": {
+      "enum": ["LoadBalancer", "ClusterIP"]
+    },
+    "ingressProxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "routeTraffic": {"type": "boolean"},
+        "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1},
+        "upstreamServerName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+        },
+        "upstreamCaConfigMap": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+      },
+      "allOf": [
+        {"if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+         "then": {"required": ["upstreamServerName", "upstreamTimeoutSeconds"]}},
+        {"if": {"properties": {"routeTraffic": {"const": true}}, "required": ["routeTraffic"]},
+         "then": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}
+      ]
+    },
+    "stream": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/[A-Za-z0-9/_-]+$"
+    },
+    "bucket": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "endpoint": {
+      "type": "string",
+      "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]+)?$"
+    },
+    "signingRegion": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "forcePathStyle": {
+      "type": "boolean"
+    },
+    "storageClass": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "pvcGiB": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "bufferBytes": {
+      "type": "integer",
+      "minimum": 268435488
+    },
+    "batchBytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "batchSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "requestsPerSecond": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "concurrency": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "autoscaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "allowCollectorColocation"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "allowCollectorColocation": {"type": "boolean"},
+        "keda": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "minReplicas": {"type": "integer", "minimum": 2, "maximum": 50},
+            "maxReplicas": {"type": "integer", "minimum": 2, "maximum": 50},
+            "pollingInterval": {"type": "integer", "minimum": 1},
+            "serverAddress": {"type": "string", "pattern": "^https?://\\S+$"},
+            "posts": {"$ref": "#/definitions/prometheusTrigger"},
+            "compressedBytes": {"$ref": "#/definitions/prometheusTrigger"},
+            "scaleDown": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "stabilizationSeconds", "periodSeconds"],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "stabilizationSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+                "periodSeconds": {"type": "integer", "minimum": 1, "maximum": 1800}
+              }
+            }
+          },
+          "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+          "then": {"required": ["serverAddress", "posts", "compressedBytes", "scaleDown"]}
+        }
+      },
+      "if": {"properties": {"allowCollectorColocation": {"const": true}}},
+      "then": {"properties": {"enabled": {"const": true}}}
+    },
+    "safeScaleDown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "maxCollectors"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "maxCollectors": {"type": "integer", "minimum": 2, "maximum": 50},
+        "image": {"type": "string", "minLength": 1},
+        "readerSecret": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {"required": ["image", "readerSecret"]}
+    },
+    "resources": {
+      "type": "object"
+    },
+    "basicSecret": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "s3Secret": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "tlsSecret": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    },
+    "certificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "dnsName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+        },
+        "issuerRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"enum": ["Issuer", "ClusterIssuer"]},
+            "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+          }
+        },
+        "reloaderDeployment": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+        "acme": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["email", "accountKeySecretName", "dns01"],
+          "properties": {
+            "email": {"type": "string", "pattern": "^[^@\\s]+@[^@\\s]+$"},
+            "accountKeySecretName": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+            "dns01": {"type": "object", "minProperties": 1}
+          }
+        }
+      },
+      "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+      "then": {"required": ["dnsName", "issuerRef", "reloaderDeployment"],
+        "properties": {"issuerRef": {"required": ["kind", "name"]}}}
+    },
+    "nodeBalancerThrottle": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20
+    },
+    "nodeBalancerFirewallId": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "nodePort": {
+      "type": "integer",
+      "minimum": 30000,
+      "maximum": 32767
+    },
+    "nodeBalancerTags": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]+$"
+      }
+    }
+  },
+  "definitions": {
+    "prometheusTrigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query", "threshold"],
+      "properties": {
+        "query": {"type": "string", "minLength": 1},
+        "threshold": {"type": "number", "exclusiveMinimum": 0}
+      }
+    }
+  }
+}

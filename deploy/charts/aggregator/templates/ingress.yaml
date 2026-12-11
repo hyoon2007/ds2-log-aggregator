@@ -1,0 +1,84 @@
+{{- if and .Values.receiverEnabled .Values.ingressProxy.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-vector
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-ingress
+  {{- if .Values.certificate.enabled }}
+  annotations:
+    secret.reloader.stakater.com/reload: {{ .Values.tlsSecret | quote }}
+  {{- end }}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}-ingress
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}-ingress
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/ingress-config.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector: {{ .Values.nodeSelector | toJson }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ .Release.Name }}-ingress
+      containers:
+        - name: nginx
+          image: {{ .Chart.Annotations.nginxImage | quote }}
+          command: [nginx, -c, /etc/ds2/nginx/nginx.conf, -g, "daemon off;"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: ready, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /ready, port: ready}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/ds2/nginx, readOnly: true}
+            - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.ingressProxy.upstreamCaConfigMap }}
+            - {name: upstream-ca, mountPath: /etc/ds2/upstream-ca, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ .Release.Name }}-ingress}
+        - name: tls
+          secret: {secretName: {{ .Values.tlsSecret }}, defaultMode: 0440}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.ingressProxy.upstreamCaConfigMap }}
+        - name: upstream-ca
+          configMap: {name: {{ .Values.ingressProxy.upstreamCaConfigMap | quote }}}
+        {{- end }}
+{{- end }}

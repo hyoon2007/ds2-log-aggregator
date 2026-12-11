@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-headless
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  {{- if eq .Values.serviceType "LoadBalancer" }}
+  annotations:
+    service.beta.kubernetes.io/linode-loadbalancer-default-protocol: tcp
+    service.beta.kubernetes.io/linode-loadbalancer-throttle: {{ .Values.nodeBalancerThrottle | quote }}
+    service.beta.kubernetes.io/linode-loadbalancer-check-type: connection
+    {{- with .Values.nodeBalancerFirewallId }}
+    service.beta.kubernetes.io/linode-loadbalancer-firewall-id: {{ . | int64 | quote }}
+    {{- end }}
+    {{- with .Values.nodeBalancerTags }}
+    service.beta.kubernetes.io/linode-loadbalancer-tags: {{ join "," . | quote }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ .Values.serviceType }}
+  selector: {app.kubernetes.io/instance: {{ if .Values.ingressProxy.routeTraffic }}{{ .Release.Name }}-ingress{{ else }}{{ .Release.Name }}{{ end }}}
+  ports:
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: https
+      {{- if and (eq .Values.serviceType "LoadBalancer") .Values.nodePort }}
+      nodePort: {{ .Values.nodePort }}
+      {{- end }}

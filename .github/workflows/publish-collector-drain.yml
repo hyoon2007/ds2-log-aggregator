@@ -1,0 +1,70 @@
+name: Build and publish collector-drain
+
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag, for example v1.0.0'
+        required: true
+        type: string
+      publish:
+        description: 'Push the tested image to GHCR after release approval'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build the LKE image
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Enter a release tag in the form v1.0.0.' >&2
+            exit 1
+          fi
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner}/collector-drain"
+          printf 'IMAGE_REF=%s\n' "$image" >> "$GITHUB_ENV"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${RELEASE_VERSION}" \
+            --tag "${image}:${RELEASE_VERSION}" services/collector-drain
+
+      - name: Test the built image
+        shell: bash
+        run: |
+          docker run --rm --platform linux/amd64 --network none --env PYTHONPATH=/app --entrypoint python \
+            --mount "type=bind,source=${GITHUB_WORKSPACE}/tests/drain,target=/checks,readonly" \
+            "${IMAGE_REF}:${RELEASE_VERSION}" \
+            -B -m unittest discover -s /checks -p 'test_*.py'
+
+      - name: Publish to GHCR and record the digest
+        if: inputs.publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          DOCKER_CONFIG="$(mktemp -d)"
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "${IMAGE_REF}:${RELEASE_VERSION}" | tee "$DOCKER_CONFIG/push.log"
+          digest="$(awk -v tag="${RELEASE_VERSION}:" '$1 == tag && $2 == "digest:" {print $3}' "$DOCKER_CONFIG/push.log")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'GHCR push completed without a recognizable image digest.' >&2
+            exit 1
+          fi
+          printf '### Published collector-drain\n\n`%s@%s`\n' "$IMAGE_REF" "$digest" >> "$GITHUB_STEP_SUMMARY"

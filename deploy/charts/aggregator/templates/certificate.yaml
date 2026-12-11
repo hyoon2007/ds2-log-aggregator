@@ -1,0 +1,40 @@
+{{- if .Values.certificate.enabled }}
+{{- if not .Values.receiverEnabled }}
+{{- if lookup "apps/v1" "StatefulSet" .Release.Namespace .Release.Name }}
+{{- fail "certificate staging would remove the existing Vector StatefulSet" }}
+{{- end }}
+{{- end }}
+{{- $certificate := .Values.certificate }}
+{{- with $certificate.acme }}
+{{- if ne $certificate.issuerRef.kind "Issuer" }}{{ fail "certificate.acme creates a namespaced Issuer; set certificate.issuerRef.kind to Issuer" }}{{ end }}
+{{- if eq .accountKeySecretName $.Values.tlsSecret }}{{ fail "ACME account and TLS secrets must have different names" }}{{ end }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $certificate.issuerRef.name | quote }}
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: {{ .email | quote }}
+    privateKeySecretRef:
+      name: {{ .accountKeySecretName | quote }}
+    solvers:
+      - dns01:
+          {{- toYaml .dns01 | nindent 10 }}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  secretName: {{ .Values.tlsSecret | quote }}
+  dnsNames:
+    - {{ $certificate.dnsName | quote }}
+  issuerRef:
+    group: cert-manager.io
+    kind: {{ $certificate.issuerRef.kind }}
+    name: {{ $certificate.issuerRef.name | quote }}
+  privateKey:
+    rotationPolicy: Always
+{{- end }}

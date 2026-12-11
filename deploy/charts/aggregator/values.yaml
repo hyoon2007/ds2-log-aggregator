@@ -1,0 +1,50 @@
+environment: customer
+profile: fixed
+receiverEnabled: true
+stream: ds2-logs
+path: /ds2
+bucket: example-logs
+endpoint: https://s3.example.invalid
+signingRegion: example
+forcePathStyle: true
+tlsSecret: ds2-ingest-tls
+certificate:
+  enabled: false
+  issuerRef:
+    kind: Issuer
+  reloaderDeployment: ds2-certificate-reloader
+basicSecret: ds2-ingest-basic
+s3Secret: ds2-archive-writer
+storageClass: linode-block-storage-retain
+pvcGiB: 50
+bufferBytes: 32212254720
+batchBytes: 50000000
+batchSeconds: 300
+requestsPerSecond: 5
+concurrency: 2
+serviceType: LoadBalancer
+ingressProxy:
+  enabled: false
+  routeTraffic: false
+  upstreamTimeoutSeconds: 10
+nodeBalancerThrottle: 20
+nodeBalancerTags: []
+nodeSelector: {}
+autoscaling:
+  enabled: false
+  allowCollectorColocation: false
+  keda:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 3
+    pollingInterval: 15
+    scaleDown:
+      enabled: false
+      stabilizationSeconds: 1800
+      periodSeconds: 180
+safeScaleDown:
+  enabled: false
+  maxCollectors: 6
+resources:
+  requests: {cpu: "500m", memory: "512Mi"}
+  limits: {cpu: "2", memory: "2Gi"}

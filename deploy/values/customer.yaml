@@ -1,0 +1,17 @@
+environment: customer
+profile: fixed
+stream: ds2-logs
+bucket: example-customer
+endpoint: https://s3-customer.example.invalid
+signingRegion: example
+tlsSecret: ds2-ingest-tls
+certificate:
+  enabled: true
+  issuerRef:
+    kind: Issuer
+    name: ds2-dns01
+  # Omit acme to use an existing Let's Encrypt DNS-01 Issuer.
+  # For a chart-managed Issuer, see the customer README for acme.dns01.
+basicSecret: ds2-ingest-basic
+s3Secret: ds2-archive-writer
+# Set nodeBalancerFirewallId to the approved customer Cloud Firewall ID to attach it.

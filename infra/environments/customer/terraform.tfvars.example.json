@@ -1,0 +1,21 @@
+{
+  "target": {
+    "environment": "customer",
+    "account_euuid": "REPLACE_ACCOUNT_EUUID",
+    "region": "REPLACE_LKE_REGION",
+    "cluster_label": "ds2-collector",
+    "pool_label": "ds2-workers",
+    "additional_tags": [],
+    "existing_cluster_id": "REPLACE_EXISTING_CLUSTER_ID_OR_NULL",
+    "kubernetes_version": "REPLACE_LKE_VERSION",
+    "worker_type": "g6-standard-4",
+    "control_plane_acl_enabled": true,
+    "api_ipv4_cidrs": ["192.0.2.1/32"],
+    "worker_firewall_id": null,
+    "bucket": "REPLACE_BUCKET",
+    "s3_endpoint": "s3-customer.example.invalid",
+    "bucket_region": "REPLACE_BUCKET_REGION",
+    "existing_bucket": true,
+    "retention_days": null
+  }
+}

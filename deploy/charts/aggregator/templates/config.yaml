@@ -1,0 +1,96 @@
+{{- if ne .Values.profile "fixed" }}{{ fail "Only the fixed profile is implemented" }}{{ end }}
+{{- if ge (int64 .Values.bufferBytes) (mul .Values.pvcGiB 1073741824) }}{{ fail "bufferBytes must fit within the individual PVC" }}{{ end }}
+{{- if and .Values.safeScaleDown.enabled (or (ne .Values.serviceType "ClusterIP") .Values.certificate.enabled) }}
+{{- fail "safeScaleDown requires an internal ClusterIP and an existing TLS Secret" }}
+{{- end }}
+{{- if .Values.receiverEnabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  vector.yaml: |
+    data_dir: /var/lib/vector
+    timezone: UTC
+    secret:
+      ds2:
+        type: directory
+        path: /etc/ds2/basic
+        remove_trailing_whitespace: false
+    sources:
+      ds2:
+        type: http_server
+        {{- if .Values.safeScaleDown.enabled }}
+        address: "127.0.0.1:8444"
+        {{- else }}
+        address: "0.0.0.0:8443"
+        {{- end }}
+        path: {{ .Values.path | quote }}
+        strict_path: true
+        method: POST
+        response_code: 200
+        {{- if not .Values.safeScaleDown.enabled }}
+        tls:
+          enabled: true
+          crt_file: /etc/ds2/tls/tls.crt
+          key_file: /etc/ds2/tls/tls.key
+        {{- end }}
+        auth:
+          strategy: basic
+          username: "SECRET[ds2.username]"
+          password: "SECRET[ds2.password]"
+        framing: {method: newline_delimited}
+        decoding: {codec: bytes}
+      {{- if .Values.autoscaling.enabled }}
+      internal:
+        type: internal_metrics
+      {{- end }}
+    {{- if .Values.safeScaleDown.enabled }}
+    transforms:
+      archive_identity:
+        type: remap
+        inputs: [ds2]
+        source: |
+          .ds2_collector_uid = get_env_var!("DS2_POD_UID")
+    {{- end }}
+    sinks:
+      {{- if .Values.autoscaling.enabled }}
+      metrics:
+        type: prometheus_exporter
+        inputs: [internal]
+        address: "0.0.0.0:9598"
+      {{- end }}
+      archive:
+        type: aws_s3
+        {{- if .Values.safeScaleDown.enabled }}
+        inputs: [archive_identity]
+        {{- else }}
+        inputs: [ds2]
+        {{- end }}
+        bucket: {{ .Values.bucket | quote }}
+        endpoint: {{ .Values.endpoint | quote }}
+        region: {{ .Values.signingRegion | quote }}
+        force_path_style: {{ .Values.forcePathStyle }}
+        {{- if .Values.safeScaleDown.enabled }}
+        key_prefix: {{ printf "ds2/%s/ingest_date=%%F/hour=%%H/collector={{ ds2_collector_uid }}/" .Values.stream | quote }}
+        {{- else }}
+        key_prefix: {{ printf "ds2/%s/ingest_date=%%F/hour=%%H/" .Values.stream | quote }}
+        {{- end }}
+        filename_append_uuid: true
+        filename_extension: log.gz
+        compression: gzip
+        encoding: {codec: text}
+        framing: {method: newline_delimited}
+        acknowledgements: {enabled: true}
+        buffer:
+          type: disk
+          when_full: block
+          max_size: {{ .Values.bufferBytes | int64 }}
+        batch:
+          max_bytes: {{ .Values.batchBytes | int64 }}
+          timeout_secs: {{ .Values.batchSeconds | int }}
+        request:
+          concurrency: {{ .Values.concurrency | int }}
+          rate_limit_duration_secs: 1
+          rate_limit_num: {{ .Values.requestsPerSecond | int }}
+{{- end }}

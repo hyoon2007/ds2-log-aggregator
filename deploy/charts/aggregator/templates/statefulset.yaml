@@ -1,0 +1,196 @@
+{{- if .Values.receiverEnabled }}
+{{- if .Values.safeScaleDown.enabled }}
+apiVersion: apps.kruise.io/v1beta1
+{{- else }}
+apiVersion: apps/v1
+{{- end }}
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  {{- if .Values.certificate.enabled }}
+  annotations:
+    secret.reloader.stakater.com/reload: {{ .Values.tlsSecret | quote }}
+  {{- end }}
+spec:
+  serviceName: {{ .Release.Name }}-headless
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: 2
+  {{- else }}
+  podManagementPolicy: Parallel
+  {{- end }}
+  {{- if .Values.certificate.enabled }}
+  updateStrategy: {type: RollingUpdate}
+  {{- end }}
+  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
+  {{- if .Values.safeScaleDown.enabled }}
+  lifecycle:
+    preDelete:
+      markPodNotReady: true
+      labelsHandler:
+        ds2.aggregator.io/await-archive: "true"
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.safeScaleDown.enabled }}
+        ds2.aggregator.io/await-archive: "true"
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if .Values.safeScaleDown.enabled }}
+      serviceAccountName: {{ .Release.Name }}-drain
+      readinessGates:
+        - conditionType: KruisePodReady
+      initContainers:
+        - name: initialize-drain-journal
+          image: {{ .Values.safeScaleDown.image | quote }}
+          args: ["initialize"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          env:
+            - name: DS2_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          volumeMounts:
+            - {name: data, mountPath: /state}
+      {{- end }}
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector: {{ .Values.nodeSelector | toJson }}
+      affinity:
+        podAntiAffinity:
+          {{- if .Values.autoscaling.allowCollectorColocation }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+          {{- else }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ .Release.Name }}
+          {{- end }}
+      containers:
+        - name: vector
+          image: {{ .Chart.Annotations.vectorImage | quote }}
+          args: ["--config", "/etc/vector/vector.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          {{- if not .Values.safeScaleDown.enabled }}
+          ports:
+            - {name: https, containerPort: 8443}
+            {{- if .Values.autoscaling.enabled }}
+            - {name: metrics, containerPort: 9598}
+            {{- end }}
+          readinessProbe:
+            tcpSocket: {port: https}
+          {{- else if .Values.autoscaling.enabled }}
+          ports:
+            - {name: metrics, containerPort: 9598}
+          {{- end }}
+          resources: {{ .Values.resources | toJson }}
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.s3Secret }}, key: access_key}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.s3Secret }}, key: secret_key}
+            - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+            {{- if .Values.safeScaleDown.enabled }}
+            - name: DS2_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- end }}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/vector}
+            - {name: config, mountPath: /etc/vector, readOnly: true}
+            {{- if not .Values.safeScaleDown.enabled }}
+            - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
+            {{- end }}
+            - {name: basic, mountPath: /etc/ds2/basic, readOnly: true}
+        {{- if .Values.safeScaleDown.enabled }}
+        - name: drain
+          image: {{ .Values.safeScaleDown.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: drain-metrics, containerPort: 9690}
+          readinessProbe:
+            httpGet: {path: /ready, port: drain-metrics}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          env:
+            - {name: DS2_WORKLOAD, value: {{ .Release.Name | quote }}}
+            - {name: DS2_PATH, value: {{ .Values.path | quote }}}
+            - {name: DS2_STREAM, value: {{ .Values.stream | quote }}}
+            - {name: DS2_S3_BUCKET, value: {{ .Values.bucket | quote }}}
+            - {name: DS2_S3_ENDPOINT, value: {{ .Values.endpoint | quote }}}
+            - {name: DS2_S3_REGION, value: {{ .Values.signingRegion | quote }}}
+            - {name: DS2_S3_ADDRESS_STYLE, value: {{ ternary "path" "virtual" .Values.forcePathStyle | quote }}}
+            - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+            - name: DS2_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: DS2_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: DS2_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          volumeMounts:
+            - {name: data, mountPath: /state}
+            - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
+            - {name: basic, mountPath: /etc/ds2/basic, readOnly: true}
+            - {name: archive-reader, mountPath: /etc/ds2/read, readOnly: true}
+            - {name: drain-api, mountPath: /etc/ds2/kube, readOnly: true}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap: {name: {{ .Release.Name }}-config}
+        - name: tls
+          secret: {secretName: {{ .Values.tlsSecret }}, defaultMode: 0440}
+        - name: basic
+          secret: {secretName: {{ .Values.basicSecret }}, defaultMode: 0440}
+        {{- if .Values.safeScaleDown.enabled }}
+        - name: archive-reader
+          secret: {secretName: {{ .Values.safeScaleDown.readerSecret }}, defaultMode: 0440}
+        - name: drain-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        storageClassName: {{ .Values.storageClass | quote }}
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: {{ printf "%dGi" (int .Values.pvcGiB) }}}
+{{- end }}

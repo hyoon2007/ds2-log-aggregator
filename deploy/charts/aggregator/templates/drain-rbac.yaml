@@ -1,0 +1,33 @@
+{{- if and .Values.receiverEnabled .Values.safeScaleDown.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-drain
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-drain
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+    resourceNames:
+      {{- range $ordinal := until (int .Values.safeScaleDown.maxCollectors) }}
+      - {{ printf "%s-%d" $.Release.Name $ordinal | quote }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-drain
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-drain
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-drain
+{{- end }}

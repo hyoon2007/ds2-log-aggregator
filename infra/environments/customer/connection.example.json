@@ -1,0 +1,12 @@
+{
+  "environment": "customer",
+  "state_backend": "http",
+  "state_url": "https://state.example.invalid/terraform/state/aggregator-customer",
+  "kubeconfig": "/secure/customer/kubeconfig",
+  "context": "ds2-collector",
+  "namespace": "ds2-collector",
+  "ingest_host": "logs.example.invalid",
+  "firewall_label": null,
+  "worker_firewall_after_create_id": null,
+  "nodebalancer_firewall_manual": false
+}

@@ -1,0 +1,52 @@
+{{- $auto := .Values.autoscaling -}}
+{{- $keda := $auto.keda -}}
+{{- if $keda.enabled }}
+{{- if not (and $auto.enabled .Values.receiverEnabled) }}
+{{- fail "autoscaling.keda requires autoscaling and a receiver" }}
+{{- end }}
+{{- if gt (int $keda.minReplicas) (int $keda.maxReplicas) }}
+{{- fail "autoscaling.keda.maxReplicas must be at least minReplicas" }}
+{{- end }}
+{{- if and $keda.scaleDown.enabled (not .Values.safeScaleDown.enabled) }}
+{{- fail "KEDA scale-down requires the collector archive safety hook" }}
+{{- end }}
+{{- if and .Values.safeScaleDown.enabled (gt (int $keda.maxReplicas) (int .Values.safeScaleDown.maxCollectors)) }}
+{{- fail "KEDA maxReplicas exceeds the archive safety hook's permitted ordinals" }}
+{{- end }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  scaleTargetRef:
+    name: {{ .Release.Name }}
+    kind: StatefulSet
+    apiVersion: {{ ternary "apps.kruise.io/v1beta1" "apps/v1" .Values.safeScaleDown.enabled }}
+  minReplicaCount: {{ $keda.minReplicas }}
+  maxReplicaCount: {{ $keda.maxReplicas }}
+  pollingInterval: {{ $keda.pollingInterval }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies: [{type: Pods, value: 1, periodSeconds: 15}]
+        scaleDown:
+          {{- if $keda.scaleDown.enabled }}
+          stabilizationWindowSeconds: {{ $keda.scaleDown.stabilizationSeconds }}
+          policies: [{type: Pods, value: 1, periodSeconds: {{ $keda.scaleDown.periodSeconds }}}]
+          {{- else }}
+          selectPolicy: Disabled
+          {{- end }}
+  triggers:
+    {{- range $name, $metric := dict "posts" $keda.posts "compressed-bytes" $keda.compressedBytes }}
+    - type: prometheus
+      name: {{ $name }}
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $keda.serverAddress | quote }}
+        query: {{ $metric.query | quote }}
+        threshold: {{ $metric.threshold | quote }}
+        ignoreNullValues: "false"
+    {{- end }}
+{{- end }}

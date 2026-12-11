@@ -1,0 +1,14 @@
+.DS_Store
+.env
+.terraform/
+*.tfstate*
+*.tfplan
+*.tfvars
+*.auto.tfvars.json
+.runtime/
+*.local.json
+*.local.yaml
+__pycache__/
+.venv/
+crash.log
+dist/

@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Environment-bound installation and verification entry points."""
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import tempfile
+import subprocess
+import sys
+from urllib.parse import urlsplit, quote
+from urllib.request import Request, urlopen
+import uuid
+
+import yaml
+import archive
+
+ROOT = Path(__file__).resolve().parents[1]
+INFRA = ROOT / "infra"
+CHART = ROOT / "deploy/charts/aggregator"
+RELEASE = "aggregator"
+FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-id"
+LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
+
+
+def check(condition, msg):
+    if not condition:
+        raise ValueError(msg)
+
+
+def run(argv, **kwargs):
+    return subprocess.run(argv, text=True, check=True, **kwargs)
+
+
+def get(argv):
+    return run(argv, stdout=subprocess.PIPE).stdout
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def api(path, update=None):
+    headers = {"Authorization": "Bearer " + os.environ["LINODE_TOKEN"]}
+    if update is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request("https://api.linode.com/v4/" + path,
+                  headers=headers, method="GET" if update is None else "PUT",
+                  data=None if update is None else json.dumps(update).encode())
+    with urlopen(req, timeout=20) as response:
+        return json.load(response)
+
+
+def api_all(path):
+    page = 1
+    while True:
+        data = api(f"{path}?page={page}")
+        yield from data["data"]
+        if page >= data["pages"]:
+            break
+        page += 1
+
+
+def nodebalancer_ipv4(service):
+    check(service["spec"]["type"] == "LoadBalancer", "expected a LoadBalancer Service")
+    ingress = service.get("status", {}).get("loadBalancer", {}).get("ingress", [])
+    addresses = {ipaddress.ip_address(i["ip"]) for i in ingress if i.get("ip")}
+    ipv4 = {str(address) for address in addresses if address.version == 4}
+    check(len(ipv4) == 1, "expected one NodeBalancer IPv4 for the A record")
+    return ipv4.pop()
+
+
+class Environment:
+    def __init__(self, name):
+        self.name = name
+        directory = INFRA / "environments" / name
+        self.varfile = directory / "terraform.local.json"
+        self.target = read(self.varfile)["target"]
+        self.conn = read(directory / "connection.local.json")
+        self.values_file = ROOT / f"deploy/values/{name}.local.yaml"
+        self.values = yaml.safe_load((CHART / "values.yaml").read_text())
+        overrides = yaml.safe_load(self.values_file.read_text())
+        check(overrides["environment"] == name, "wrong values environment")
+        self.certificate = self.values["certificate"] | overrides.get("certificate", {})
+        self.ingress_proxy = self.values["ingressProxy"] | overrides.get("ingressProxy", {})
+        self.values.update(overrides)
+        t, c, v = self.target, self.conn, self.values
+        check(t["environment"] == c["environment"] == name, "wrong target environment")
+        check(v["serviceType"] == "LoadBalancer", "environment commands expect the existing LoadBalancer Service")
+        check(t["bucket"] == v["bucket"], "Terraform and Helm buckets differ")
+        uuid.UUID(t["account_euuid"])
+        check(v["signingRegion"] != "example", "supply the S3 signing region")
+        check(v["endpoint"] == "https://" + t["s3_endpoint"], "Terraform and Helm S3 endpoints differ")
+        check(not any(marker in json.dumps([t, c, v]) for marker in
+                      ("REPLACE_", ".invalid", "192.0.2.1/32")), "replace example inputs")
+        self.backend = c.get("state_backend", "http")
+        check(self.backend in ("http", "local"), "expected http or local state backend")
+        if self.backend == "http":
+            state = urlsplit(c["state_url"])
+            check(state.scheme == "https" and state.hostname and not state.username and not state.query
+                  and not state.fragment and state.path.endswith("/aggregator-" + name),
+                  "expected a dedicated HTTPS state URL ending in /aggregator-" + name)
+        if c.get("ingest_host"):
+            check(re.fullmatch(r"[a-zA-Z0-9.-]+", c["ingest_host"]), "expected plain DNS name")
+            c["ingest_host"] = c["ingest_host"].removesuffix(".").lower()
+        self.work = ROOT / ".runtime" / name
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.state_path = self.work / "terraform.tfstate"
+        self.tf_root = self.work / "terraform-root" if self.backend == "local" else INFRA
+        self.tf = ["terraform", f"-chdir={self.tf_root}"]
+        self.kube = ["kubectl", "--kubeconfig", c["kubeconfig"], "--context", c["context"],
+                     "--namespace", c["namespace"]]
+        self.helm = ["helm", "--kubeconfig", c["kubeconfig"], "--kube-context", c["context"],
+                     "--namespace", c["namespace"]]
+        os.environ["TF_DATA_DIR"] = str(self.work / ("terraform-local" if self.backend == "local" else "terraform"))
+        check(os.getenv("TF_WORKSPACE", "default") == "default", "use the default workspace")
+        check(not any(k.startswith("TF_CLI_ARGS") or k in ("LINODE_URL", "LINODE_API_VERSION")
+                      for k in os.environ), "remove Terraform CLI or Linode API overrides")
+
+    def chart_options(self):
+        options = ["-f", str(self.values_file)]
+        if self.certificate["enabled"] or self.ingress_proxy["enabled"]:
+            host = self.conn.get("ingest_host")
+            check(host, "set ingest_host in the environment connection file")
+        if self.certificate["enabled"]:
+            options += ["--set-string", "certificate.dnsName=" + host]
+        if self.ingress_proxy["enabled"]:
+            options += ["--set-string", "ingressProxy.upstreamServerName=" + host]
+        return options
+
+    def preflight(self):
+        t = self.target
+        check(api("account")["euuid"].lower() == t["account_euuid"].lower(), "wrong Linode account")
+        if self.conn.get("firewall_label") or self.conn.get("worker_firewall_after_create_id"):
+            self.firewall()
+        for region, capability in ((t["region"], "Kubernetes"), (t["bucket_region"], "Object Storage")):
+            info = api("regions/" + quote(region, safe=""))
+            check(info["id"] == region and capability in info["capabilities"], f"{region} lacks {capability}")
+        run(["helm", "lint", "--strict", str(CHART), *self.chart_options(),
+             "--kube-version", t["kubernetes_version"]], env=dict(os.environ, KUBECONFIG=str(self.work / "offline")))
+        if t.get("existing_cluster_id") is not None:
+            self.cluster(t["existing_cluster_id"])
+        if t["existing_bucket"]:
+            self.bucket()
+
+    def firewall(self):
+        firewall_id = self.conn.get("worker_firewall_after_create_id", self.target.get("worker_firewall_id"))
+        check(self.conn.get("firewall_label") and type(firewall_id) is int and firewall_id > 0,
+              "configure the named worker firewall ID")
+        if self.conn.get("nodebalancer_firewall_manual"):
+            check(self.conn.get("worker_firewall_after_create_id") and self.values.get("nodeBalancerFirewallId") is None,
+                  "manual NodeBalancer firewall requires a worker firewall ID and no Service firewall ID")
+        else:
+            check(self.values.get("nodeBalancerFirewallId") == firewall_id,
+                  "worker and NodeBalancer must reference the same existing firewall ID")
+        if self.conn.get("worker_firewall_after_create_id"):
+            check(self.target.get("existing_cluster_id") is None and self.target.get("worker_firewall_id") is None,
+                  "post-provision firewall assignment requires a new cluster with no pool firewall ID")
+        scope = f"networking/firewalls/{firewall_id}"
+        fw = api(scope)
+        check(fw["label"] == self.conn["firewall_label"] and fw["status"] == "enabled",
+              "expected the named firewall to be enabled")
+        rules = api(scope + "/rules")
+        check(rules["inbound_policy"] == "DROP", "firewall must deny inbound traffic by default")
+        for rule in rules["inbound"]:
+            if rule["action"] == "ACCEPT":
+                sources = {ipaddress.ip_network(address, strict=False)
+                           for addresses in rule["addresses"].values() for address in addresses}
+                if any(source.prefixlen == 0 for source in sources):
+                    public_icmp_rule = self.conn.get("public_icmp_rule")
+                    check(public_icmp_rule and public_icmp_rule == rule.get("label")
+                          and rule["protocol"] == "ICMP" and not rule.get("ports")
+                          and {str(source) for source in sources} == {"0.0.0.0/0", "::/0"},
+                          "firewall has an inbound rule accepting all IPv4 or IPv6 sources")
+
+    def bucket(self):
+        t = self.target
+        b = api("object-storage/buckets/" + quote(t["bucket_region"], safe="") + "/" + quote(t["bucket"], safe=""))
+        check(b["label"] == t["bucket"] and b["region"] == t["bucket_region"] and
+              "https://" + b["s3_endpoint"] == self.values["endpoint"], "wrong Object Storage target")
+
+    def cluster(self, cluster_id):
+        t = self.target
+        cluster = api(f"lke/clusters/{int(cluster_id)}")
+        check((cluster["label"], cluster["region"], cluster["k8s_version"]) ==
+              (t["cluster_label"], t["region"], t["kubernetes_version"]), "wrong LKE cluster or version")
+
+    def init(self):
+        if self.backend == "local":
+            self.tf_root.mkdir(mode=0o700, exist_ok=True)
+            for path in (*INFRA.glob("*.tf"), INFRA / ".terraform.lock.hcl"):
+                shutil.copyfile(path, self.tf_root / path.name)
+            modules = self.tf_root / "modules"
+            if not modules.is_symlink():
+                modules.symlink_to(INFRA / "modules", target_is_directory=True)
+            check(modules.resolve() == INFRA / "modules", "wrong Terraform module directory")
+            (self.tf_root / "backend_override.tf").write_text('terraform {\n  backend "local" {}\n}\n')
+            run(self.tf + ["init", "-input=false", "-reconfigure", "-lockfile=readonly",
+                           f"-backend-config=path={self.state_path}"])
+            return
+        url = self.conn["state_url"]
+        args = dict(address=url, lock_address=url + "/lock", unlock_address=url + "/lock",
+                    lock_method="POST", unlock_method="DELETE", skip_cert_verification="false")
+        run(self.tf + ["init", "-input=false", "-reconfigure", "-lockfile=readonly"] +
+            [f"-backend-config={k}={v}" for k, v in args.items()])
+
+    def plan(self):
+        self.init()
+        run(self.tf + ["validate"])
+        path = self.work / f"aggregator-{uuid.uuid4().hex}.tfplan"
+        run(self.tf + ["plan", "-input=false", "-lock-timeout=30s", f"-var-file={self.varfile}", f"-out={path}"])
+        stamp = self.stamp(path)
+        path.with_suffix(".receipt.json").write_text(json.dumps(stamp))
+        print(path)
+
+    def stamp(self, path):
+        state = str(self.state_path) if self.backend == "local" else self.conn["state_url"]
+        return dict(environment=self.name, target=self.target, state=state,
+                    worker_firewall_after_create_id=self.conn.get("worker_firewall_after_create_id"),
+                    sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def apply(self, path):
+        check(read(path.with_suffix(".receipt.json")) == self.stamp(path),
+              "saved plan does not match environment, backend, inputs or checksum")
+        self.init()
+        plan = json.loads(get(self.tf + ["show", "-json", path]))
+        check(not any("delete" in r["change"]["actions"] for r in plan.get("resource_changes", [])),
+              "saved plan contains deletion/replacement; review outside the fixed installation")
+        run(self.tf + ["apply", "-input=false", "-lock-timeout=30s", path])
+        if self.conn.get("worker_firewall_after_create_id"):
+            self.protect_workers()
+
+    def protect_workers(self):
+        check(self.conn.get("worker_firewall_after_create_id"), "no post-provision worker firewall configured")
+        cluster_id = int(get(self.tf + ["output", "-raw", "cluster_id"]).strip())
+        self.cluster(cluster_id)
+        self.worker_protection(cluster_id, configure=True)
+
+    def worker_protection(self, cluster_id, configure=False):
+        firewall_id = self.conn["worker_firewall_after_create_id"]
+        pools = list(api_all(f"lke/clusters/{cluster_id}/pools"))
+        check(len(pools) == 1 and pools[0]["type"] == self.target["worker_type"]
+              and not (pools[0].get("autoscaler") or {}).get("enabled"),
+              "expected only the approved fixed worker pool")
+        workers = {n["instance_id"] for n in pools[0]["nodes"]}
+        check(len(workers) == 2 and all(type(i) is int and i > 0 for i in workers), "expected two provisioned workers")
+        for worker_id in sorted(workers):
+            path = f"linode/instances/{worker_id}"
+            info = api(path)
+            check(info.get("lke_cluster_id") == int(cluster_id) and info["region"] == self.target["region"],
+                  "worker differs from the approved cluster")
+            if info.get("interface_generation") == "linode":
+                interfaces = [i for i in api_all(path + "/interfaces")
+                              if i.get("public") is not None or i.get("vpc") is not None]
+                check(interfaces, "no public or VPC worker interfaces to protect")
+                for interface in interfaces:
+                    route = f"{path}/interfaces/{interface['id']}"
+                    active = interface.get("firewall_id")
+                    if configure and active is None:
+                        api(route, {"firewall_id": firewall_id})
+                    check(api(route).get("firewall_id") == firewall_id, "worker interface firewall differs")
+            else:
+                route = path + "/firewalls"
+                active = {f["id"] for f in api_all(route)}
+                if configure and not active:
+                    api(route, {"firewall_ids": [firewall_id]})
+                    active = {f["id"] for f in api_all(route)}
+                check(active == {firewall_id}, "worker firewall differs")
+            tags = info.get("tags", [])
+            required_tags = set(self.target.get("additional_tags", []))
+            if configure and not required_tags.issubset(tags):
+                api(path, {"tags": tags + sorted(required_tags.difference(tags))})
+                tags = api(path).get("tags", [])
+            check(required_tags.issubset(tags), "worker is missing configured tags")
+            print(f"Worker {worker_id}: firewall {firewall_id} and configured tags verified")
+
+    def kubejson(self, *args):
+        return json.loads(get(self.kube + ["get", *args, "-o", "json"]))
+
+    def find_resource(self, kind, name):
+        result = get(self.kube + ["get", kind, name, "--ignore-not-found", "-o", "json"])
+        return json.loads(result) if result else None
+
+    def kubernetes_context(self, stage_kubeconfig=False):
+        self.init()
+        cluster_id = get(self.tf + ["output", "-raw", "cluster_id"]).strip()
+        self.cluster(cluster_id)
+        endpoints = {x["endpoint"].rstrip("/") for x in api_all(f"lke/clusters/{cluster_id}/api-endpoints")}
+        path = Path(self.conn["kubeconfig"])
+        if stage_kubeconfig and not path.exists():
+            check(path.parent.resolve() == self.work, "store the downloaded kubeconfig under the environment runtime directory")
+            payload = base64.b64decode(api(f"lke/clusters/{cluster_id}/kubeconfig")["kubeconfig"], validate=True)
+            # Use the kubeconfig context name supplied by LKE before choosing the target context.
+            config = yaml.safe_load(payload)
+            default_context = config["current-context"]
+            contexts = {c["name"]: c["context"] for c in config["contexts"]}
+            server = next(c["cluster"]["server"] for c in config["clusters"]
+                          if c["name"] == contexts[default_context]["cluster"])
+            check(server.rstrip("/") in endpoints, "downloaded kubeconfig does not point to the selected LKE API server")
+            check(self.conn["context"] == default_context or self.conn["context"] not in contexts, "conflicting kubeconfig context")
+            next(c for c in config["contexts"] if c["name"] == default_context)["name"] = self.conn["context"]
+            config["current-context"] = self.conn["context"]
+            with path.open("x") as out:
+                yaml.safe_dump(config, out)
+        addr = get(self.kube + ["config", "view", "--minify", "-o",
+                               "jsonpath={.clusters[0].cluster.server}"])
+        check(addr.rstrip("/") in endpoints, "kubeconfig API server differs from the LKE cluster")
+        if self.conn.get("worker_firewall_after_create_id"):
+            self.worker_protection(cluster_id)
+        return cluster_id
+
+    def expose(self):
+        stage_kubeconfig = self.name != "customer"
+        if stage_kubeconfig:
+            check(self.conn.get("worker_firewall_after_create_id"),
+                  "staged ingress requires the dedicated firewall")
+        else:
+            check(self.conn.get("ingest_host"), "set ingest_host before exposing the customer Service")
+        self.kubernetes_context(stage_kubeconfig=stage_kubeconfig)
+        self.kubejson("nodes")
+        namespace = self.find_resource("namespace", self.conn["namespace"])
+        service = self.find_resource("svc", RELEASE) if namespace else None
+        if not service:
+            run(self.helm + ["install", RELEASE, str(CHART), *self.chart_options(),
+                             "--set", "receiverEnabled=false,certificate.enabled=false",
+                             "--create-namespace", "--wait", "--timeout", "10m"])
+            service = self.kubejson("svc", RELEASE)
+        if self.name == "customer":
+            self.check_release_owner(service)
+            if not service.get("status", {}).get("loadBalancer", {}).get("ingress"):
+                run(self.kube + ["wait", f"service/{RELEASE}", "--timeout=10m",
+                                 "--for=jsonpath={.status.loadBalancer.ingress}"])
+                service = self.kubejson("svc", RELEASE)
+            print(f"DNS record  {self.conn['ingest_host']}.  A  {nodebalancer_ipv4(service)}")
+        if self.conn.get("worker_firewall_after_create_id") or self.values.get("nodeBalancerFirewallId"):
+            self.verify_nodebalancer_firewall(service)
+
+    def check_release_owner(self, resource):
+        annotations = resource["metadata"].get("annotations", {})
+        check(annotations.get("meta.helm.sh/release-name") == RELEASE and
+              annotations.get("meta.helm.sh/release-namespace") == self.conn["namespace"],
+              f"{resource['kind']} is not owned by this Helm release")
+
+    def verify_nodebalancer_firewall(self, service):
+        endpoints = service["status"]["loadBalancer"].get("ingress", [])
+        check(endpoints, "NodeBalancer ingress is still pending")
+        if self.conn.get("nodebalancer_firewall_manual"):
+            check(FIREWALL_ANNOTATION not in service["metadata"].get("annotations", {}),
+                  "remove the Service firewall annotation before using a manually attached firewall")
+        addresses = {e["ip"] for e in endpoints if "ip" in e}
+        firewall_id = self.conn.get("worker_firewall_after_create_id") or self.values.get("nodeBalancerFirewallId")
+        balancers = [n for n in api_all("nodebalancers") if n["region"] == self.target["region"] and
+                     addresses & {n.get("ipv4"), n.get("ipv6")}]
+        check(len(balancers) == 1, "cannot identify the environment's NodeBalancer")
+        balancer = balancers[0]
+        required_tags = set(self.values["nodeBalancerTags"])
+        check(required_tags.issubset(balancer.get("tags", [])), "NodeBalancer is missing configured tags")
+        firewalls = {f["id"] for f in api_all(f"nodebalancers/{balancer['id']}/firewalls")}
+        for endpoint in endpoints:
+            print("NodeBalancer endpoint:", endpoint.get("ip") or endpoint["hostname"])
+        check(firewalls == {firewall_id}, "NodeBalancer firewall differs")
+        print(f"NodeBalancer {balancer['id']}: firewall {firewall_id} verified")
+
+    def bootstrap(self, require_tls=True):
+        check(self.conn.get("ingest_host"), "set ingest_host before deploying the receiver")
+        cluster_id = self.kubernetes_context()
+        self.bucket()
+        self.kubejson("namespace", self.conn["namespace"])
+        sc = self.kubejson("storageclass", self.values["storageClass"])
+        check(sc["reclaimPolicy"] == "Retain", "StorageClass must retain released PVs")
+        selector = self.values["nodeSelector"]
+        pools = list(api_all(f"lke/clusters/{cluster_id}/pools"))
+        # An existing LKE may contain other pools. Restrict the workload to the validated pool(s).
+        nodes = self.kubejson("nodes")["items"]
+        matching = [n for n in nodes if all(n["metadata"]["labels"].get(k) == v for k, v in selector.items())]
+        ready = [n for n in matching if not n["spec"].get("unschedulable") and
+                 not any(t["effect"] in ("NoSchedule", "NoExecute") for t in n["spec"].get("taints", [])) and
+                 any(c["type"] == "Ready" and c["status"] == "True" for c in n["status"]["conditions"])]
+        check(len(ready) >= 2, "need two distinct eligible Ready workers")
+        fixed_ids = {str(node["instance_id"]) for pool in pools if not (pool.get("autoscaler") or {}).get("enabled")
+                     for node in pool["nodes"]}
+        check(all(n["spec"].get("providerID", "").rsplit("/", 1)[-1] in fixed_ids for n in matching),
+              "nodeSelector must select workers in a fixed LKE pool")
+        for hpa in self.kubejson("hpa")["items"]:
+            target = hpa["spec"]["scaleTargetRef"]
+            check((target["kind"], target["name"]) != ("StatefulSet", RELEASE), "HPA targets the fixed release")
+        self.check_secret("basicSecret", {"username", "password"})
+        self.check_secret("s3Secret", {"access_key", "secret_key"})
+        if require_tls:
+            self.check_secret("tlsSecret", {"tls.crt", "tls.key"})
+
+    def check_secret(self, field, keys):
+        # kubectl prints only populated key names.
+        names = get(self.kube + ["get", "secret", self.values[field], "-o",
+                    'go-template={{range $k,$v := .data}}{{if $v}}{{$k}}{{"\\n"}}{{end}}{{end}}']).splitlines()
+        check(keys <= set(names), f"missing key in {self.values[field]}")
+
+    def check_dns(self, service):
+        def addresses(host):
+            return {ipaddress.ip_address(i[4][0]) for i in
+                    socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+
+        host = self.conn["ingest_host"]
+        try:
+            published = addresses(host)
+        except socket.gaierror as exc:
+            raise ValueError(f"could not resolve ingest host {host}; verify the DNS record and retry") from exc
+        ingress = service["status"]["loadBalancer"].get("ingress", [])
+        allowed = set().union(*(addresses(i.get("ip") or i["hostname"]) for i in ingress))
+        if self.certificate["enabled"]:
+            ipv4 = nodebalancer_ipv4(service)
+            check({str(address) for address in published if address.version == 4} == {ipv4},
+                  f"expected DNS record  {host}.  A  {ipv4}")
+        check(published and published <= allowed, "ingest DNS differs from NodeBalancer")
+
+    def issuer_ref(self):
+        ref = self.certificate["issuerRef"]
+        return dict(group="cert-manager.io", kind=ref.get("kind", "Issuer"), name=ref["name"])
+
+    def check_certificate(self, certificate):
+        self.check_release_owner(certificate)
+        spec = certificate["spec"]
+        check(spec["dnsNames"] == [self.conn["ingest_host"]] and spec["issuerRef"] == self.issuer_ref()
+              and spec["secretName"] == self.values["tlsSecret"],
+              "Certificate hostname, issuer or TLS Secret differs from the release settings")
+
+    def prepare_certificate(self, args):
+        service = self.kubejson("svc", RELEASE)
+        self.check_release_owner(service)
+        self.check_dns(service)
+        if self.values.get("nodeBalancerFirewallId"):
+            self.verify_nodebalancer_firewall(service)
+        if not self.certificate.get("acme"):
+            ref = self.issuer_ref()
+            issuer = self.kubejson(f"{ref['kind'].lower()}.cert-manager.io", ref["name"])
+            acme = issuer["spec"].get("acme", {})
+            solvers = acme.get("solvers", [])
+            check(acme.get("server") == LETS_ENCRYPT and solvers and
+                  all("dns01" in solver and "http01" not in solver for solver in solvers),
+                  "configure a Let's Encrypt production Issuer with DNS-01 solvers")
+        run(self.kube + ["rollout", "status", f"deployment/{self.certificate['reloaderDeployment']}", "--timeout=2m"])
+        certificate_kind = "certificate.cert-manager.io"
+        certificate = self.find_resource(certificate_kind, RELEASE)
+        if certificate:
+            self.check_certificate(certificate)
+        if self.find_resource("sts", RELEASE):
+            check(certificate, "migrate the existing StatefulSet and TLS Secret before enabling managed TLS")
+        else:
+            if not certificate:
+                secret = get(self.kube + ["get", "secret", self.values["tlsSecret"], "--ignore-not-found", "-o", "name"])
+                check(not secret, "choose an unused TLS Secret name before issuing a certificate")
+            stage = [*args, "--set", "receiverEnabled=false"]
+            self.dry_run_chart(stage)
+            run(self.helm + ["upgrade", *stage, "--timeout", "10m"])
+        run(self.kube + ["wait", f"{certificate_kind}/{RELEASE}", "--for=condition=Ready", "--timeout=10m"])
+        self.check_certificate(self.kubejson(certificate_kind, RELEASE))
+        self.check_secret("tlsSecret", {"tls.crt", "tls.key"})
+
+    def dry_run_chart(self, args):
+        rendered = get(self.helm + ["template", *args, "--kube-version", self.target["kubernetes_version"]])
+        run(self.kube + ["apply", "--dry-run=server", "-f", "-"], input=rendered)
+
+    def deploy(self):
+        if self.conn.get("nodebalancer_firewall_manual"):
+            self.verify_nodebalancer_firewall(self.kubejson("svc", RELEASE))
+        args = [RELEASE, str(CHART), *self.chart_options()]
+        managed = self.certificate["enabled"]
+        if managed:
+            self.prepare_certificate(args)
+        receiver = [*args, "--set", "receiverEnabled=true"]
+        self.dry_run_chart(receiver)
+        run(self.helm + ["upgrade", "--install", *receiver, "--wait", "--timeout", "10m"])
+        self.verify(dns=managed)
+
+    def ready_endpoints(self, service):
+        endpoints = self.kubejson("endpointslices", "-l", f"kubernetes.io/service-name={service}")
+        return {e.get("targetRef", {}).get("name") for s in endpoints["items"] for e in (s.get("endpoints") or [])
+                if e.get("conditions", {}).get("ready") is True}
+
+    def verify(self, dns=True):
+        pods = {f"{RELEASE}-0", f"{RELEASE}-1"}
+        args = [RELEASE, str(CHART), *self.chart_options(), "--set", "receiverEnabled=true",
+                "--kube-version", self.target["kubernetes_version"]]
+        desired = yaml.safe_load(get(self.helm + ["template", *args, "--show-only", "templates/config.yaml"]))
+        check(self.kubejson("configmap", RELEASE + "-config")["data"] == desired["data"],
+              "live Vector config differs from this environment's values")
+        sts = self.kubejson("sts", RELEASE)
+        image = yaml.safe_load((CHART / "Chart.yaml").read_text())["annotations"]["vectorImage"]
+        check(sts["spec"]["template"]["spec"]["containers"][0]["image"] == image, "Vector image differs")
+        check(sts["spec"]["replicas"] == sts["status"].get("readyReplicas") == 2, "need two ready collectors")
+        proxy = RELEASE + "-ingress"
+        if self.ingress_proxy["enabled"]:
+            deployed = self.kubejson("deployment", proxy)
+            check(deployed["spec"]["replicas"] == deployed["status"].get("readyReplicas") == 2,
+                  "expected two ready ingress proxy replicas")
+            check(self.ready_endpoints(RELEASE + "-vector") == pods,
+                  "expected both collector endpoints on the Vector Service")
+        if self.ingress_proxy["routeTraffic"]:
+            public = self.ready_endpoints(RELEASE)
+            check(len(public) == 2 and all(name and name.startswith(proxy + "-") for name in public),
+                  "expected both ingress proxy endpoints on the LoadBalancer")
+        else:
+            check(self.ready_endpoints(RELEASE) == pods, "expected both collector endpoints on the LoadBalancer")
+        nodes, volumes = set(), set()
+        for pod in sorted(pods):
+            p = self.kubejson("pod", pod)
+            nodes.add(p["spec"]["nodeName"])
+            claim = next(v["persistentVolumeClaim"]["claimName"] for v in p["spec"]["volumes"] if v["name"] == "data")
+            pvc = self.kubejson("pvc", claim)
+            check(pvc["status"]["phase"] == "Bound" and pvc["spec"]["storageClassName"] == self.values["storageClass"],
+                  "collector PVC is not bound to the selected class")
+            volumes.add(pvc["spec"]["volumeName"])
+            print(pod, p["spec"]["nodeName"], claim, pvc["spec"]["volumeName"])
+        check(len(nodes) == len(volumes) == 2, "collectors require distinct nodes and volumes")
+        service = self.kubejson("svc", RELEASE)
+        if self.conn.get("nodebalancer_firewall_manual"):
+            self.verify_nodebalancer_firewall(service)
+        ingress = service["status"]["loadBalancer"].get("ingress", [])
+        check(ingress, "NodeBalancer ingress is pending")
+        print("NodeBalancer", ingress)
+        if dns:
+            self.check_dns(service)
+            host = self.conn["ingest_host"]
+            with socket.create_connection((host, 443), timeout=10) as sock:
+                with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+                    if self.certificate["enabled"]:
+                        self.check_certificate(self.kubejson("certificate.cert-manager.io", RELEASE))
+                        pem = base64.b64decode(get(self.kube + ["get", "secret", self.values["tlsSecret"],
+                                                "-o", r"jsonpath={.data.tls\.crt}"])).decode()
+                        leaf = pem.split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----"
+                        check(tls.getpeercert(binary_form=True) == ssl.PEM_cert_to_DER_cert(leaf),
+                              "endpoint is not yet serving the certificate from the TLS Secret")
+                    print("TLS", host, tls.version())
+
+
+def main():
+    os.umask(0o077)
+    cmd = Path(sys.argv[0]).name
+    parser = argparse.ArgumentParser()
+    environments = sorted(template.parent.name for template in
+                          (INFRA / "environments").glob("*/connection.example.json"))
+    parser.add_argument("--env", required=True, choices=environments)
+    if cmd == "apply":
+        parser.add_argument("--plan-file", type=Path, required=True)
+    if cmd == "deploy":
+        parser.add_argument("--profile", required=True, choices=["fixed"])
+    if cmd in ("smoke", "reconcile"):
+        parser.add_argument("--run-id", required=cmd == "reconcile", type=archive.valid_run_id)
+        parser.add_argument("--timeout", type=int, default=390)
+    if cmd == "lookup":
+        for arg in ("start-kst", "end-kst"):
+            parser.add_argument("--" + arg, required=True)
+        parser.add_argument("--arrival-margin-minutes", required=True, type=int)
+        parser.add_argument("--output", required=True, type=Path)
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--time-field", default="reqTimeSec")
+        group.add_argument("--time-column", type=int)
+        parser.add_argument("--delimiter", default="\t")
+    a = parser.parse_args()
+    env = Environment(a.env)
+    if a.env != "customer" and not os.getenv("LINODE_TOKEN"):
+        matching = [m for line in (ROOT / ".env").read_text().splitlines()
+                    if (m := re.fullmatch(r"\s*(?:export\s+)?LINODE_TOKEN\s*=\s*(.+)", line))]
+        check(len(matching) == 1, "expected one LINODE_TOKEN entry in .env")
+        token, = shlex.split(matching[0][1], comments=True)
+        os.environ["LINODE_TOKEN"] = token
+    env.preflight()
+    if cmd == "plan":
+        env.plan()
+    elif cmd == "apply":
+        env.apply(a.plan_file.resolve())
+    elif cmd == "protect-workers":
+        env.init()
+        env.protect_workers()
+    elif cmd == "expose":
+        env.expose()
+    elif cmd in ("deploy", "verify", "smoke", "bootstrap"):
+        env.bootstrap(require_tls=cmd != "deploy" or not env.certificate["enabled"])
+        if cmd == "deploy":
+            env.deploy()
+        if cmd in ("verify", "smoke"):
+            env.verify()
+    if cmd in ("smoke", "reconcile"):
+        env.bucket()
+        run_id = a.run_id or dt.datetime.now(archive.UTC).strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:12]
+        folder = env.work / "runs" / run_id
+        if cmd == "smoke":
+            archive.send(folder, run_id, env.values, "https://" + env.conn["ingest_host"] + env.values["path"])
+        report = archive.reconcile(folder, env.values, archive.reader(env.values), timeout=a.timeout)
+        print(folder / "report.json", json.dumps({k: v for k, v in report.items() if k != "objects"}))
+        return 0 if report["passed"] else 1
+    if cmd == "lookup":
+        env.bucket()
+        check(not a.output.exists(), "lookup output already exists")
+        with tempfile.NamedTemporaryFile(dir=a.output.parent) as out:
+            count = archive.lookup(archive.reader(env.values), env.values, a.start_kst, a.end_kst,
+                                   a.arrival_margin_minutes, out, a.time_field, a.time_column, a.delimiter)
+            out.flush()
+            os.link(out.name, a.output)
+        print(count, "records", a.output)
+    print(cmd, a.env, "OK")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))
