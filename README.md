@@ -1,5 +1,7 @@
 # DS2 Vector Aggregator 설치 및 운영
 
+**한국어** · [English](README.en.md)
+
 Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Service에 NodeBalancer IPv4가 할당되면 설치 스크립트가 A 레코드를 안내한다. 고객 DNS 담당자가 A 레코드를 등록하고, cert-manager는 DNS-01 검증에 필요한 TXT와 TLS 인증서의 발급·갱신을 처리한다.
 
 기본 프로파일은 표준 LKE에서 Vector 수집기 2대와 각 수집기용 50GiB PVC를 사용한다. 두 수집기를 서로 다른 워커에 배치한다. 수집기와 워커의 자동확장은 기본값에서 꺼져 있다. [시험 결과와 미검증 항목](TEST_RESULTS.md)
@@ -103,24 +105,7 @@ Reloader는 고객 네임스페이스에서 실행한다. 이미 해당 네임�
 ### DNS-01 Issuer 선택
 
 - 기존 Issuer를 재사용할 때는 `certificate.issuerRef.kind`를 `Issuer` 또는 `ClusterIssuer`로 지정하고 이름을 입력한다. 설치 스크립트는 Let’s Encrypt 운영 ACME 서버와 DNS-01 solver 구성을 확인한다. namespaced `Issuer`는 Vector와 같은 namespace에 둔다.
-- 차트에서 Issuer를 만들 때는 `issuerRef.kind: Issuer`로 설정하고 `certificate.acme`에 연락처, ACME 계정 키를 저장할 Secret 이름, 고객 DNS 공급자의 `dns01` 설정을 넣는다. 예시는 Cloudflare를 사용한다. 각 공급자의 공식 solver 형식에 맞게 `dns01`을 구성한다.
-
-```yaml
-tlsSecret: ds2-ingest-tls
-certificate:
-  enabled: true
-  issuerRef:
-    kind: Issuer
-    name: ds2-dns01
-  acme:
-    email: dns-operations@customer.example
-    accountKeySecretName: customer-letsencrypt-account
-    dns01:
-      cloudflare:
-        apiTokenSecretRef:
-          name: customer-dns-api
-          key: api-token
-```
+- 차트에서 Issuer를 만들 때는 `issuerRef.kind: Issuer`로 설정하고 `certificate.acme`에 연락처, ACME 계정 키를 저장할 Secret 이름, 고객 DNS 공급자의 `dns01` 설정을 넣는다. Cloudflare 예제의 `tlsSecret`과 `certificate`를 `deploy/values/customer.local.yaml`에 반영하고, 실제 공급자의 solver 형식과 Secret 이름에 맞게 수정한다. [공통 DNS-01 Helm 예제](examples/dns01.yaml)
 
 운영 DNS 영역의 쓰기 권한을 제공하기 어려우면 `_acme-challenge.<수신 도메인>`을 별도 검증용 DNS 영역으로 CNAME 위임하고 `dns01`에 `cnameStrategy: Follow`를 설정한다. DNS API 자격 증명의 범위는 실제 TXT를 관리할 영역으로 제한한다. [cert-manager DNS-01 공급자와 위임](https://cert-manager.io/docs/configuration/acme/dns01/)
 
@@ -236,22 +221,9 @@ KEDA 쿼리에서는 정상적으로 관측한 무부하에 값 0을, 관측 실
 
 ## LKE에서 사이드카 이미지 다운로드
 
-공개 버전 `v0.1.0`의 이미지 주소는 `ghcr.io/hyoon2007/collector-drain@sha256:f47940cc3e8252b720a5dfe4d7ae2cd435ccc06f22661a77366eac9d0df37128`다. 아래 오버레이에 같은 digest를 사용한다. [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
+공개 버전 `v0.1.0`의 고정 이미지 주소는 공통 Helm 예제의 `safeScaleDown.image`에 있다. 이 예제는 기존 TLS Secret을 사용하는 격리 `ClusterIP` 릴리스의 사이드카 설정이다. KEDA 자동 축소를 켜려면 위의 수집기 자동확장 설정도 적용한다. [공통 안전 축소 Helm 예제](examples/safe-scale-down.yaml) · [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
 공개 GHCR 이미지의 digest를 자동 안전 축소용 Helm 오버레이의 `safeScaleDown.image`에 지정하면 LKE 워커가 `ghcr.io`에서 인증 없이 내려받는다. 기본 `fixed` 프로파일에서는 사이드카가 비활성화돼 있다. 현재 워크플로의 대상이 `linux/amd64`이므로 이 이미지를 쓸 워커의 `kubernetes.io/arch`가 `amd64`인지 확인한다. [GitHub 공개 이미지 다운로드](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes 컨테이너 이미지](https://kubernetes.io/docs/concepts/containers/images/)
-
-```yaml
-serviceType: ClusterIP
-certificate:
-  enabled: false
-tlsSecret: ds2-drain-tls
-nodeSelector:
-  kubernetes.io/arch: amd64
-safeScaleDown:
-  enabled: true
-  image: ghcr.io/hyoon2007/collector-drain@sha256:f47940cc3e8252b720a5dfe4d7ae2cd435ccc06f22661a77366eac9d0df37128
-  readerSecret: ds2-archive-reader
-```
 
 고객 환경 적용을 승인받은 뒤에는 실제 클러스터 context와 격리 릴리스의 namespace를 사용한다. Pod가 생성되면 `describe`의 Events에서 `Pulled` 또는 `ImagePullBackOff`를, `get`으로 컨테이너별 `imageID`를 확인한다. 다운로드가 실패하면 워커의 `ghcr.io` 접근, 패키지 공개 상태, digest와 이미지 아키텍처를 확인한다.
 
@@ -290,3 +262,7 @@ python tests/local_smoke.py --vector /path/to/vector --evidence-dir /tmp/ds2-cus
 ```
 
 위 Terraform 테스트는 모의 provider를 사용한다. 로컬 스모크 시험에는 차트와 같은 Vector 버전의 호스트 실행 파일과 OpenSSL이 필요하다. 고객 DNS API의 실제 TXT 생성·삭제, Let’s Encrypt 스테이징 검증, 고객 NodeBalancer의 공개 수신 확인은 고객 입력과 별도 적용 승인을 받은 뒤 실행한다.
+
+## 문서 유지 관리
+
+한국어판을 기준으로 설치 절차나 시험 결과가 바뀌는 PR에서 두 언어를 함께 갱신한다. DNS-01 설정과 이미지 digest는 공통 Helm 예제에서 수정한다. [English README](README.en.md) · [영문 시험 결과](TEST_RESULTS.en.md)

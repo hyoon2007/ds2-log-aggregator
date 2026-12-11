@@ -1,0 +1,14 @@
+tlsSecret: ds2-ingest-tls
+certificate:
+  enabled: true
+  issuerRef:
+    kind: Issuer
+    name: ds2-dns01
+  acme:
+    email: dns-operations@customer.example
+    accountKeySecretName: customer-letsencrypt-account
+    dns01:
+      cloudflare:
+        apiTokenSecretRef:
+          name: customer-dns-api
+          key: api-token

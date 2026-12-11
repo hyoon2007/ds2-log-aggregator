@@ -1,6 +1,10 @@
 # DS2 Vector Aggregator 시험 결과
 
+**한국어** · [English](TEST_RESULTS.en.md)
+
 **시험 기간** 2026-12-10~11 KST. 로컬 Kubernetes·모의 S3, 격리 표준 LKE·실제 Linode Object Storage, 시험용 DataStream 2 스트림에서 수행한 검증을 정리했다. 고객 계정에서의 설치와 전환 검증은 고객 입력과 적용 승인 후 진행한다. [설치 및 운영](README.md)
+
+설치 시 한글판과 영문판에서 같은 Helm 예제를 사용한다. [DNS-01 예제](examples/dns01.yaml) · [안전 축소 예제](examples/safe-scale-down.yaml)
 
 ## 측정 방법
 

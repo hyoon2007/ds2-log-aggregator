@@ -1,0 +1,10 @@
+serviceType: ClusterIP
+certificate:
+  enabled: false
+tlsSecret: ds2-drain-tls
+nodeSelector:
+  kubernetes.io/arch: amd64
+safeScaleDown:
+  enabled: true
+  image: ghcr.io/hyoon2007/collector-drain@sha256:f47940cc3e8252b720a5dfe4d7ae2cd435ccc06f22661a77366eac9d0df37128
+  readerSecret: ds2-archive-reader
