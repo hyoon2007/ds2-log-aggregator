@@ -232,9 +232,11 @@ KEDA 쿼리에서는 정상적으로 관측한 무부하에 값 0을, 관측 실
 
 1. 기본 브랜치에 `.github/workflows/publish-collector-drain.yml`이 있는 상태에서 **Actions → Build and publish collector-drain → Run workflow**를 선택한다. `version`에는 `v1.0.0` 형식의 새 버전을 입력한다. 기본값인 `publish=false`는 `linux/amd64` 이미지를 빌드하고 컨테이너 안에서 사이드카 단위 시험을 실행한다. [GitHub Actions 수동 실행](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow)
 2. 이미지 게시 승인을 받으면 `publish=true`로 실행한다. 빌드와 시험에 성공한 이미지를 `ghcr.io/<저장소 소유자>/collector-drain:<version>`에 게시한다. 워크플로는 GitHub가 제공하는 `GITHUB_TOKEN`을 사용한다. 이미 같은 이름의 패키지가 있다면 패키지 설정에서 이 저장소의 Actions에 쓰기 권한을 부여한다. 게시된 이미지의 `ghcr.io/.../collector-drain@sha256:...` 경로는 실행 **Summary**에서 확인한다. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [GitHub 패키지의 Actions 권한](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#ensuring-workflow-access-to-your-package)
-3. GHCR 패키지의 공개 여부는 GitHub 저장소와 별도로 관리한다. 이미지를 공개하기로 승인한 경우 패키지의 **Package settings → Change visibility → Public**에서 설정한다. 공개 전환 뒤에는 비공개로 되돌릴 수 없다. [GitHub 패키지 공개 설정](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-an-organization)
+3. GHCR 패키지의 공개 여부는 GitHub 저장소와 별도로 확인한다. 패키지가 `Private`이고 공개 승인을 받았다면 **Package settings → Change visibility → Public**에서 설정한다. 공개 전환 뒤에는 비공개로 되돌릴 수 없다. [GitHub 패키지 공개 설정](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
 
 ## LKE에서 사이드카 이미지 다운로드
+
+공개 버전 `v0.1.0`의 이미지 주소는 `ghcr.io/hyoon2007/collector-drain@sha256:f47940cc3e8252b720a5dfe4d7ae2cd435ccc06f22661a77366eac9d0df37128`다. 아래 오버레이에 같은 digest를 사용한다. [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
 공개 GHCR 이미지의 digest를 자동 안전 축소용 Helm 오버레이의 `safeScaleDown.image`에 지정하면 LKE 워커가 `ghcr.io`에서 인증 없이 내려받는다. 기본 `fixed` 프로파일에서는 사이드카가 비활성화돼 있다. 현재 워크플로의 대상이 `linux/amd64`이므로 이 이미지를 쓸 워커의 `kubernetes.io/arch`가 `amd64`인지 확인한다. [GitHub 공개 이미지 다운로드](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes 컨테이너 이미지](https://kubernetes.io/docs/concepts/containers/images/)
 
@@ -247,7 +249,7 @@ nodeSelector:
   kubernetes.io/arch: amd64
 safeScaleDown:
   enabled: true
-  image: ghcr.io/example-org/collector-drain@sha256:<Summary에서-확인한-digest>
+  image: ghcr.io/hyoon2007/collector-drain@sha256:f47940cc3e8252b720a5dfe4d7ae2cd435ccc06f22661a77366eac9d0df37128
   readerSecret: ds2-archive-reader
 ```
 

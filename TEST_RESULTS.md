@@ -52,7 +52,9 @@
 
 배포 압축 파일을 새 디렉터리에 풀어 Terraform `fmt`·`validate`와 모의 plan 4개, Helm `lint`·`template`, Python 단위 시험 23개를 통과했다. Service 단계에서는 Service 2개만 렌더링됐고, 인증서 관리형 설치에서는 Vector 2대와 `Certificate`가 렌더링됐다. 로컬 스모크 재실행의 시간·크기 배치 각각에서 HTTP 200 8건과 저장본 24줄을 확인했다. 변형 데이터를 넣은 대조 시험도 통과했다.
 
-전달본의 GitHub Actions와 같은 명령으로 로컬 `linux/amd64` 사이드카 이미지를 빌드했고 컨테이너 단위 시험 3건을 통과했다. 게시 단계의 실패 처리와 digest 출력은 모의 GHCR 응답으로 확인했다. 공개 이미지의 digest를 넣은 Helm 렌더링에서는 초기화 컨테이너와 사이드카가 같은 주소를 사용했다. GitHub 저장소 공개, 실제 GHCR 게시, 고객 LKE의 다운로드 확인은 승인 후 진행한다.
+전달본의 GitHub Actions와 같은 명령으로 로컬 `linux/amd64` 사이드카 이미지를 빌드했고 컨테이너 단위 시험 3건을 통과했다. 게시 단계의 실패 처리와 digest 출력은 모의 GHCR 응답으로 확인했다. Helm 렌더링에서는 초기화 컨테이너와 사이드카가 동일한 이미지 주소를 사용했다.
+
+공개 버전 `v0.1.0`을 게시한 GitHub Actions 실행도 컨테이너 시험 3건을 통과했다. GitHub 계정에 로그인하지 않고 공개 GHCR에서 태그와 고정 digest가 동일한 `linux/amd64` 이미지로 해석됨을 확인했다. 고객 LKE의 다운로드와 고객 환경 적용은 보류한다. [게시 실행](https://github.com/hyoon2007/ds2-log-aggregator/actions/runs/48805060336) · [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
 ## 고객 환경에서 확인할 항목
 
