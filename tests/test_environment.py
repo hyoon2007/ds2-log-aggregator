@@ -136,7 +136,7 @@ class EnvironmentTests(unittest.TestCase):
                 else:
                     env.deploy()
                     verify.assert_called_once_with(dns=True)
-                    secret.assert_called_once_with("tlsSecret", {"tls.crt", "tls.key"})
+                    secret.assert_called_once_with(env.values["tlsSecret"], {"tls.crt", "tls.key"})
             calls = [call.args[0] for call in run.call_args_list]
             self.assertIn("receiverEnabled=false", calls[1])
             self.assertIn("--for=condition=Ready", calls[2])
@@ -238,6 +238,16 @@ class EnvironmentTests(unittest.TestCase):
             env.verify_nodebalancer_firewall(service)
         service["metadata"]["annotations"] = {commands.FIREWALL_ANNOTATION: "42"}
         with self.assertRaisesRegex(ValueError, "remove the Service firewall annotation"):
+            env.verify_nodebalancer_firewall(service)
+
+    def test_manual_nodebalancer_firewall_can_be_verified_independently(self):
+        env = self.customer()
+        env.conn["nodebalancer_firewall_manual_id"] = 42
+        self.assertTrue(env.manual_nodebalancer_firewall())
+        self.assertEqual(env.nodebalancer_firewall_id(), 42)
+        service = self.service([{"ip": "203.0.113.10"}])
+        nodebalancer = {"id": 123, "ipv4": "203.0.113.10", "region": "test"}
+        with patch.object(commands, "api_all", side_effect=[[nodebalancer], [{"id": 42}]]):
             env.verify_nodebalancer_firewall(service)
 
     def test_foreign_context(self):

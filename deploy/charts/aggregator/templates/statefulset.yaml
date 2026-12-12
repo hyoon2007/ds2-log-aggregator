@@ -7,7 +7,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ .Release.Name }}
-  {{- if .Values.certificate.enabled }}
+  {{- if and .Values.certificate.enabled (not .Values.safeScaleDown.enabled) }}
   annotations:
     secret.reloader.stakater.com/reload: {{ .Values.tlsSecret | quote }}
   {{- end }}
@@ -41,6 +41,9 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+        {{- if eq .Values.profile "integrated" }}
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       {{- if .Values.safeScaleDown.enabled }}

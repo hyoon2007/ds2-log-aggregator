@@ -1,6 +1,9 @@
-{{- if ne .Values.profile "fixed" }}{{ fail "Only the fixed profile is implemented" }}{{ end }}
 {{- if ge (int64 .Values.bufferBytes) (mul .Values.pvcGiB 1073741824) }}{{ fail "bufferBytes must fit within the individual PVC" }}{{ end }}
-{{- if and .Values.safeScaleDown.enabled (or (ne .Values.serviceType "ClusterIP") .Values.certificate.enabled) }}
+{{- if eq .Values.profile "integrated" }}
+{{- if not (and (eq .Values.serviceType "LoadBalancer") .Values.ingressProxy.enabled .Values.ingressProxy.routeTraffic .Values.safeScaleDown.enabled .Values.autoscaling.keda.enabled .Values.autoscaling.keda.scaleDown.enabled (not .Values.autoscaling.allowCollectorColocation)) }}
+{{- fail "integrated requires a public NGINX proxy, dedicated collector nodes and KEDA with safe scale-down" }}
+{{- end }}
+{{- else if and .Values.safeScaleDown.enabled (or (ne .Values.serviceType "ClusterIP") .Values.certificate.enabled) }}
 {{- fail "safeScaleDown requires an internal ClusterIP and an existing TLS Secret" }}
 {{- end }}
 {{- if .Values.receiverEnabled }}

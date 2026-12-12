@@ -60,7 +60,7 @@ def listening(process, p, log):
 def rendered():
     chart = ROOT / "deploy/charts/aggregator"
     configs = []
-    for overlay in (None, ROOT / "deploy/values/customer.yaml"):
+    for overlay in (None, ROOT / "deploy/values/customer-fixed.yaml"):
         args = [str(chart), "--kube-version", "1.32.0"]
         expected = ["ConfigMap", "Service", "Service", "StatefulSet"]
         if overlay is not None:

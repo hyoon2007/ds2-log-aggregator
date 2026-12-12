@@ -8,5 +8,6 @@
   "ingest_host": "logs.example.invalid",
   "firewall_label": null,
   "worker_firewall_after_create_id": null,
-  "nodebalancer_firewall_manual": false
+  "nodebalancer_firewall_manual": false,
+  "nodebalancer_firewall_manual_id": null
 }

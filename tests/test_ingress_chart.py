@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "deploy/charts/aggregator"
-VALUES = ROOT / "deploy/values/customer.yaml"
+VALUES = ROOT / "deploy/values/customer-fixed.yaml"
 PROXY = ["--set", "ingressProxy.enabled=true", "--set-string",
          "ingressProxy.upstreamServerName=logs.proxy.test"]
 

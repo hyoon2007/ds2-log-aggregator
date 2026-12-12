@@ -1,0 +1,134 @@
+{{- define "aggregator.prometheusConfig" }}
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+scrape_configs:
+  {{- range $job, $port := dict "ds2-collectors" "drain-metrics" "ds2-vector" "metrics" }}
+  - job_name: {{ $job }}
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [{{ $.Release.Namespace | quote }}]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance, __meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: {{ printf "%s;%s" $.Release.Name $port | quote }}
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        action: keep
+        {{- if eq $port "drain-metrics" }}
+        regex: 'ds2_(collector_.*|intake_.*)'
+        {{- else }}
+        regex: 'vector_(buffer_.*|component_(received|sent|discarded|errors)_.*)'
+        {{- end }}
+  {{- end }}
+{{- end }}
+{{- if and (eq .Values.profile "integrated") .Values.receiverEnabled }}
+{{- $name := printf "%s-prometheus" .Release.Name }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+data:
+  prometheus.yml: |{{ include "aggregator.prometheusConfig" . | nindent 4 }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ printf "%dGi" (int .Values.prometheus.storageGiB) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/instance: {{ $name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/instance: {{ $name }}}
+      annotations:
+        checksum/config: {{ include "aggregator.prometheusConfig" . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      nodeSelector: {{ .Values.nodeSelector | toJson }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prometheus
+          image: {{ .Values.prometheus.image | quote }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=14d
+            - {{ printf "--storage.tsdb.retention.size=%dGB" (div (mul (int .Values.prometheus.storageGiB) 8) 10) | quote }}
+          ports: [{name: http, containerPort: 9090}]
+          readinessProbe: {httpGet: {path: /-/ready, port: http}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: '1', memory: 2Gi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: {{ $name }}}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ $name }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/instance: {{ $name }}}
+  ports: [{name: http, port: 9090, targetPort: http}]
+{{- end }}

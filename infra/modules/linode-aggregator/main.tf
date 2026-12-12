@@ -14,6 +14,7 @@ variable "target" {
     existing_cluster_id       = optional(number)
     kubernetes_version        = string
     worker_type               = string
+    worker_autoscaler         = optional(object({ min = number, max = number }))
     control_plane_acl_enabled = optional(bool, true)
     api_ipv4_cidrs            = optional(list(string), [])
     worker_firewall_id        = optional(number)
@@ -45,10 +46,17 @@ resource "linode_lke_cluster" "collector" {
   }
   pool {
     type        = var.target.worker_type
-    count       = 2
+    count       = var.target.worker_autoscaler == null ? 2 : null
     label       = var.target.pool_label
     tags        = var.target.additional_tags
     firewall_id = var.target.worker_firewall_id
+    dynamic "autoscaler" {
+      for_each = var.target.worker_autoscaler == null ? [] : [var.target.worker_autoscaler]
+      content {
+        min = autoscaler.value.min
+        max = autoscaler.value.max
+      }
+    }
   }
   lifecycle { prevent_destroy = true }
 }

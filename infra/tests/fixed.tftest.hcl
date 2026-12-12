@@ -49,6 +49,24 @@ run "existing_resources" {
   }
 }
 
+run "new_integrated_worker_pool" {
+  command = plan
+  module { source = "./modules/linode-aggregator" }
+  variables {
+    target = merge(var.target, {
+      environment       = "customer"
+      worker_autoscaler = { min = 2, max = 8 }
+    })
+  }
+  assert {
+    condition = (
+      linode_lke_cluster.collector[0].pool[0].autoscaler[0].min == 2 &&
+      linode_lke_cluster.collector[0].pool[0].autoscaler[0].max == 8
+    )
+    error_message = "The integrated pool must pass the 2–8 worker bounds to the Linode resource."
+  }
+}
+
 run "customer_can_disable_control_plane_acl" {
   command = plan
   module { source = "./modules/linode-aggregator" }

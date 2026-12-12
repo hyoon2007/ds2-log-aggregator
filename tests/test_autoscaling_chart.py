@@ -73,3 +73,33 @@ class TestAutoscalingChart(unittest.TestCase):
                 result = render(invalid)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
+
+    def test_customer_integrated_profile_stages_the_public_service_then_deploys_privately(self):
+        values = yaml.safe_load((ROOT / "deploy/values/customer.yaml").read_text())
+        values["certificate"]["dnsName"] = "logs.example.test"
+        values["ingressProxy"]["upstreamServerName"] = "logs.example.test"
+
+        def release(overrides):
+            result = render(overrides)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return {(doc["kind"], doc["metadata"]["name"]): doc for doc in yaml.safe_load_all(result.stdout)}
+
+        live = release(values)
+        staged = release(dict(values, receiverEnabled=False, certificate={"enabled": False}))
+        public_service = ("Service", "collector")
+        self.assertEqual(live[public_service], staged[public_service])
+        self.assertEqual(live[public_service]["spec"]["selector"]["app.kubernetes.io/instance"], "collector-ingress")
+        self.assertEqual(live[("Service", "collector-vector")]["spec"]["type"], "ClusterIP")
+        self.assertNotIn(("ScaledObject", "collector"), staged)
+        self.assertNotIn(("PersistentVolumeClaim", "collector-prometheus"), staged)
+        self.assertEqual(live[("PersistentVolumeClaim", "collector-prometheus")]["spec"]["resources"]["requests"]["storage"], "20Gi")
+        collector = live[("StatefulSet", "collector")]
+        self.assertEqual(collector["apiVersion"], "apps.kruise.io/v1beta1")
+        self.assertEqual(collector["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"], "200Gi")
+        self.assertEqual(collector["spec"]["template"]["metadata"]["annotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"], "false")
+        scaler = live[("ScaledObject", "collector")]["spec"]
+        self.assertEqual((scaler["minReplicaCount"], scaler["maxReplicaCount"]), (2, 8))
+        for trigger in scaler["triggers"]:
+            self.assertEqual(trigger["metadata"]["serverAddress"], "http://collector-prometheus.default.svc:9090")
+            self.assertIn('min(up{job="ds2-collectors"}) == 1', trigger["metadata"]["query"])
+        self.assertFalse(any("grafana" in name for _, name in live))

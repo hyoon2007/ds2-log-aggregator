@@ -1,5 +1,5 @@
 environment: customer
-profile: fixed
+profile: integrated
 stream: ds2-logs
 bucket: example-customer
 endpoint: https://s3-customer.example.invalid
@@ -17,4 +17,30 @@ s3Secret: ds2-archive-writer
 pvcGiB: 200
 # 160 GiB leaves 40 GiB of the PVC outside the Vector buffer budget.
 bufferBytes: 171798691840
+nodeSelector:
+  kubernetes.io/arch: amd64
+ingressProxy:
+  enabled: true
+  routeTraffic: true
+  upstreamTimeoutSeconds: 15
+autoscaling:
+  enabled: true
+  keda:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    posts: {threshold: 5}
+    compressedBytes: {threshold: 3000000}
+    scaleDown:
+      enabled: true
+      stabilizationSeconds: 1800
+      periodSeconds: 180
+safeScaleDown:
+  enabled: true
+  maxCollectors: 8
+  image: ghcr.io/hyoon2007/collector-drain@sha256:c6bcaf6a58dafbd6bdc6b9c1932f617c131da6f9b492980f133089b55b52f831
+  readerSecret: ds2-archive-reader
+prometheus:
+  image: docker.io/prom/prometheus:v3.5.0
+  storageGiB: 20
 # Set nodeBalancerFirewallId to the approved customer Cloud Firewall ID to attach it.

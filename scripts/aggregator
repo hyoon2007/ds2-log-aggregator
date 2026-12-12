@@ -16,6 +16,7 @@ import ssl
 import tempfile
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit, quote
 from urllib.request import Request, urlopen
 import uuid
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INFRA = ROOT / "infra"
 CHART = ROOT / "deploy/charts/aggregator"
 RELEASE = "aggregator"
+PROFILE_ANNOTATION = "ds2.aggregator.io/profile"
 FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-id"
 LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
 
@@ -94,6 +96,18 @@ class Environment:
         self.values.update(overrides)
         t, c, v = self.target, self.conn, self.values
         check(t["environment"] == c["environment"] == name, "wrong target environment")
+        self.profile = v["profile"]
+        self.integrated = self.profile == "integrated"
+        self.statefulset_kind = "statefulsets.apps.kruise.io" if self.integrated else "sts"
+        worker_autoscaler = t.get("worker_autoscaler")
+        check(self.integrated or not worker_autoscaler, "fixed profile requires a fixed worker pool")
+        if self.integrated and t.get("existing_cluster_id") is None:
+            keda = v["autoscaling"]["keda"]
+            check(worker_autoscaler and worker_autoscaler["min"] >= keda["minReplicas"]
+                  and worker_autoscaler["max"] >= keda["maxReplicas"],
+                  "worker autoscaler limits must cover the integrated collector limits")
+            check(not c.get("worker_firewall_after_create_id"),
+                  "use automatic firewall assignment for workers created by the node autoscaler")
         check(v["serviceType"] == "LoadBalancer", "environment commands expect the existing LoadBalancer Service")
         check(t["bucket"] == v["bucket"], "Terraform and Helm buckets differ")
         uuid.UUID(t["account_euuid"])
@@ -139,7 +153,13 @@ class Environment:
     def preflight(self):
         t = self.target
         check(api("account")["euuid"].lower() == t["account_euuid"].lower(), "wrong Linode account")
-        if self.conn.get("firewall_label") or self.conn.get("worker_firewall_after_create_id"):
+        if self.conn.get("nodebalancer_firewall_manual_id") is not None:
+            firewall_id = self.conn["nodebalancer_firewall_manual_id"]
+            check(type(firewall_id) is int and firewall_id > 0 and not self.values.get("nodeBalancerFirewallId")
+                  and not self.conn.get("worker_firewall_after_create_id"),
+                  "manual NodeBalancer firewall requires a positive ID, no Service annotation, and independent worker protection")
+            self.check_firewall(firewall_id)
+        elif self.conn.get("firewall_label") or self.conn.get("worker_firewall_after_create_id"):
             self.firewall()
         for region, capability in ((t["region"], "Kubernetes"), (t["bucket_region"], "Object Storage")):
             info = api("regions/" + quote(region, safe=""))
@@ -164,10 +184,12 @@ class Environment:
         if self.conn.get("worker_firewall_after_create_id"):
             check(self.target.get("existing_cluster_id") is None and self.target.get("worker_firewall_id") is None,
                   "post-provision firewall assignment requires a new cluster with no pool firewall ID")
+        self.check_firewall(firewall_id, self.conn["firewall_label"])
+
+    def check_firewall(self, firewall_id, label=None):
         scope = f"networking/firewalls/{firewall_id}"
         fw = api(scope)
-        check(fw["label"] == self.conn["firewall_label"] and fw["status"] == "enabled",
-              "expected the named firewall to be enabled")
+        check(fw["status"] == "enabled" and (label is None or fw["label"] == label), "expected the approved firewall to be enabled")
         rules = api(scope + "/rules")
         check(rules["inbound_policy"] == "DROP", "firewall must deny inbound traffic by default")
         for rule in rules["inbound"]:
@@ -233,7 +255,7 @@ class Environment:
         self.init()
         plan = json.loads(get(self.tf + ["show", "-json", path]))
         check(not any("delete" in r["change"]["actions"] for r in plan.get("resource_changes", [])),
-              "saved plan contains deletion/replacement; review outside the fixed installation")
+              "saved plan contains deletion/replacement; review outside the installation")
         run(self.tf + ["apply", "-input=false", "-lock-timeout=30s", path])
         if self.conn.get("worker_firewall_after_create_id"):
             self.protect_workers()
@@ -335,12 +357,13 @@ class Environment:
             service = self.kubejson("svc", RELEASE)
         if self.name == "customer":
             self.check_release_owner(service)
+            self.check_service_profile(service)
             if not service.get("status", {}).get("loadBalancer", {}).get("ingress"):
                 run(self.kube + ["wait", f"service/{RELEASE}", "--timeout=10m",
                                  "--for=jsonpath={.status.loadBalancer.ingress}"])
                 service = self.kubejson("svc", RELEASE)
             print(f"DNS record  {self.conn['ingest_host']}.  A  {nodebalancer_ipv4(service)}")
-        if self.conn.get("worker_firewall_after_create_id") or self.values.get("nodeBalancerFirewallId"):
+        if self.nodebalancer_firewall_id():
             self.verify_nodebalancer_firewall(service)
 
     def check_release_owner(self, resource):
@@ -349,14 +372,25 @@ class Environment:
               annotations.get("meta.helm.sh/release-namespace") == self.conn["namespace"],
               f"{resource['kind']} is not owned by this Helm release")
 
+    def check_service_profile(self, service):
+        live = service["metadata"].get("annotations", {}).get(PROFILE_ANNOTATION, "fixed")
+        check(live == self.profile, "use a new namespace for a different profile; migrate the running receiver separately")
+
+    def nodebalancer_firewall_id(self):
+        return (self.conn.get("nodebalancer_firewall_manual_id") or self.conn.get("worker_firewall_after_create_id")
+                or self.values.get("nodeBalancerFirewallId"))
+
+    def manual_nodebalancer_firewall(self):
+        return self.conn.get("nodebalancer_firewall_manual") or self.conn.get("nodebalancer_firewall_manual_id")
+
     def verify_nodebalancer_firewall(self, service):
         endpoints = service["status"]["loadBalancer"].get("ingress", [])
         check(endpoints, "NodeBalancer ingress is still pending")
-        if self.conn.get("nodebalancer_firewall_manual"):
+        if self.manual_nodebalancer_firewall():
             check(FIREWALL_ANNOTATION not in service["metadata"].get("annotations", {}),
                   "remove the Service firewall annotation before using a manually attached firewall")
         addresses = {e["ip"] for e in endpoints if "ip" in e}
-        firewall_id = self.conn.get("worker_firewall_after_create_id") or self.values.get("nodeBalancerFirewallId")
+        firewall_id = self.nodebalancer_firewall_id()
         balancers = [n for n in api_all("nodebalancers") if n["region"] == self.target["region"] and
                      addresses & {n.get("ipv4"), n.get("ipv6")}]
         check(len(balancers) == 1, "cannot identify the environment's NodeBalancer")
@@ -385,23 +419,38 @@ class Environment:
                  not any(t["effect"] in ("NoSchedule", "NoExecute") for t in n["spec"].get("taints", [])) and
                  any(c["type"] == "Ready" and c["status"] == "True" for c in n["status"]["conditions"])]
         check(len(ready) >= 2, "need two distinct eligible Ready workers")
-        fixed_ids = {str(node["instance_id"]) for pool in pools if not (pool.get("autoscaler") or {}).get("enabled")
-                     for node in pool["nodes"]}
-        check(all(n["spec"].get("providerID", "").rsplit("/", 1)[-1] in fixed_ids for n in matching),
-              "nodeSelector must select workers in a fixed LKE pool")
+        eligible_ids = {n["spec"].get("providerID", "").rsplit("/", 1)[-1] for n in matching}
+        if self.integrated:
+            selected = [pool for pool in pools if any(str(node["instance_id"]) in eligible_ids for node in pool["nodes"])]
+            check(len(selected) == 1, "select a single eligible worker pool for the integrated profile")
+            pool, = selected
+            limits = pool.get("autoscaler") or {}
+            keda = self.values["autoscaling"]["keda"]
+            check(pool["type"] == self.target["worker_type"] and limits.get("enabled") and
+                  limits["min"] >= keda["minReplicas"] and limits["max"] >= keda["maxReplicas"] and
+                  eligible_ids <= {str(node["instance_id"]) for node in pool["nodes"]},
+                  "selected LKE pool must have the configured worker type and cover the collector replica range")
+            self.check_secret(self.values["safeScaleDown"]["readerSecret"], {"access_key", "secret_key"})
+        else:
+            fixed_ids = {str(node["instance_id"]) for pool in pools if not (pool.get("autoscaler") or {}).get("enabled")
+                         for node in pool["nodes"]}
+            check(eligible_ids <= fixed_ids, "nodeSelector must select workers in a fixed LKE pool")
         for hpa in self.kubejson("hpa")["items"]:
             target = hpa["spec"]["scaleTargetRef"]
-            check((target["kind"], target["name"]) != ("StatefulSet", RELEASE), "HPA targets the fixed release")
-        self.check_secret("basicSecret", {"username", "password"})
-        self.check_secret("s3Secret", {"access_key", "secret_key"})
+            if (target["kind"], target["name"]) == ("StatefulSet", RELEASE):
+                check(self.integrated and any(owner["kind"] == "ScaledObject" and owner["name"] == RELEASE
+                                              for owner in hpa["metadata"].get("ownerReferences", [])),
+                      "another HPA targets the collector release")
+        self.check_secret(self.values["basicSecret"], {"username", "password"})
+        self.check_secret(self.values["s3Secret"], {"access_key", "secret_key"})
         if require_tls:
-            self.check_secret("tlsSecret", {"tls.crt", "tls.key"})
+            self.check_secret(self.values["tlsSecret"], {"tls.crt", "tls.key"})
 
-    def check_secret(self, field, keys):
+    def check_secret(self, name, keys):
         # kubectl prints only populated key names.
-        names = get(self.kube + ["get", "secret", self.values[field], "-o",
+        names = get(self.kube + ["get", "secret", name, "-o",
                     'go-template={{range $k,$v := .data}}{{if $v}}{{$k}}{{"\\n"}}{{end}}{{end}}']).splitlines()
-        check(keys <= set(names), f"missing key in {self.values[field]}")
+        check(keys <= set(names), f"missing key in {name}")
 
     def check_dns(self, service):
         def addresses(host):
@@ -435,6 +484,7 @@ class Environment:
     def prepare_certificate(self, args):
         service = self.kubejson("svc", RELEASE)
         self.check_release_owner(service)
+        self.check_service_profile(service)
         self.check_dns(service)
         if self.values.get("nodeBalancerFirewallId"):
             self.verify_nodebalancer_firewall(service)
@@ -451,7 +501,7 @@ class Environment:
         certificate = self.find_resource(certificate_kind, RELEASE)
         if certificate:
             self.check_certificate(certificate)
-        if self.find_resource("sts", RELEASE):
+        if self.find_resource(self.statefulset_kind, RELEASE):
             check(certificate, "migrate the existing StatefulSet and TLS Secret before enabling managed TLS")
         else:
             if not certificate:
@@ -462,15 +512,21 @@ class Environment:
             run(self.helm + ["upgrade", *stage, "--timeout", "10m"])
         run(self.kube + ["wait", f"{certificate_kind}/{RELEASE}", "--for=condition=Ready", "--timeout=10m"])
         self.check_certificate(self.kubejson(certificate_kind, RELEASE))
-        self.check_secret("tlsSecret", {"tls.crt", "tls.key"})
+        self.check_secret(self.values["tlsSecret"], {"tls.crt", "tls.key"})
 
     def dry_run_chart(self, args):
         rendered = get(self.helm + ["template", *args, "--kube-version", self.target["kubernetes_version"]])
         run(self.kube + ["apply", "--dry-run=server", "-f", "-"], input=rendered)
 
     def deploy(self):
-        if self.conn.get("nodebalancer_firewall_manual"):
-            self.verify_nodebalancer_firewall(self.kubejson("svc", RELEASE))
+        if self.integrated or self.manual_nodebalancer_firewall():
+            service = self.kubejson("svc", RELEASE)
+            self.check_release_owner(service)
+            self.check_service_profile(service)
+            if self.manual_nodebalancer_firewall():
+                self.verify_nodebalancer_firewall(service)
+            if self.integrated:
+                self.install_autoscaling_addons()
         args = [RELEASE, str(CHART), *self.chart_options()]
         managed = self.certificate["enabled"]
         if managed:
@@ -478,7 +534,35 @@ class Environment:
         receiver = [*args, "--set", "receiverEnabled=true"]
         self.dry_run_chart(receiver)
         run(self.helm + ["upgrade", "--install", *receiver, "--wait", "--timeout", "10m"])
+        if self.integrated:
+            run(self.kube + ["wait", f"scaledobject.keda.sh/{RELEASE}", "--for=condition=Ready", "--timeout=5m"])
+            minimum = self.values["autoscaling"]["keda"]["minReplicas"]
+            deadline = time.monotonic() + 300
+            while len(self.ready_endpoints(RELEASE + "-vector")) < minimum:
+                check(time.monotonic() < deadline, "timed out waiting for ready integrated collectors")
+                time.sleep(5)
         self.verify(dns=managed)
+
+    def install_autoscaling_addons(self):
+        addons = (
+            # The Kruise chart creates kruise-system itself. Store its Helm release in kube-system.
+            ("ds2-openkruise", "kube-system", "kruise", "https://openkruise.github.io/charts/", "1.9.2",
+             "statefulsets.apps.kruise.io", "v1beta1", ["--set", r"featureGates=KruiseDaemon=false\,ImagePullJobGate=false"]),
+            ("ds2-keda", "keda", "keda", "https://kedacore.github.io/charts", "2.21.0",
+             "scaledobjects.keda.sh", "v1alpha1", ["--create-namespace"]),
+        )
+        for release, namespace, chart, repo, version, crd, api_version, options in addons:
+            command = [*self.helm[:-1], namespace]
+            releases = json.loads(get(command + ["list", "--all", "--filter", f"^{release}$", "-o", "json"]))
+            existing = self.find_resource("crd", crd)
+            if not existing or any(item["status"] != "deployed" for item in releases):
+                run(command + ["upgrade", "--install", release, chart, "--repo", repo, "--version", version,
+                               "--wait", "--timeout", "10m", *options])
+            run(self.kube + ["wait", f"crd/{crd}", "--for=condition=Established", "--timeout=2m"])
+            definitions = self.kubejson("crd", crd)["spec"]["versions"]
+            check(any(item["name"] == api_version and item["served"] for item in definitions),
+                  f"{crd} must serve {api_version}")
+        run(self.kube + ["wait", "apiservice/v1beta1.external.metrics.k8s.io", "--for=condition=Available", "--timeout=2m"])
 
     def ready_endpoints(self, service):
         endpoints = self.kubejson("endpointslices", "-l", f"kubernetes.io/service-name={service}")
@@ -492,17 +576,29 @@ class Environment:
         desired = yaml.safe_load(get(self.helm + ["template", *args, "--show-only", "templates/config.yaml"]))
         check(self.kubejson("configmap", RELEASE + "-config")["data"] == desired["data"],
               "live Vector config differs from this environment's values")
-        sts = self.kubejson("sts", RELEASE)
+        sts = self.kubejson(self.statefulset_kind, RELEASE)
         image = yaml.safe_load((CHART / "Chart.yaml").read_text())["annotations"]["vectorImage"]
         check(sts["spec"]["template"]["spec"]["containers"][0]["image"] == image, "Vector image differs")
-        check(sts["spec"]["replicas"] == sts["status"].get("readyReplicas") == 2, "need two ready collectors")
+        if self.integrated:
+            keda = self.values["autoscaling"]["keda"]
+            pods = self.ready_endpoints(RELEASE + "-vector")
+            check(keda["minReplicas"] <= len(pods) <= keda["maxReplicas"], "ready collectors outside the KEDA range")
+            scaler = self.kubejson("scaledobjects.keda.sh", RELEASE)
+            check(any(c["type"] == "Ready" and c["status"] == "True" for c in scaler.get("status", {}).get("conditions", [])),
+                  "KEDA ScaledObject is not Ready")
+            monitor = self.kubejson("pvc", RELEASE + "-prometheus")
+            check(monitor["status"]["phase"] == "Bound" and monitor["spec"]["storageClassName"] == self.values["storageClass"],
+                  "Prometheus PVC is not bound to the selected class")
+            check(self.ready_endpoints(RELEASE + "-prometheus"), "Prometheus has no Ready endpoint")
+        else:
+            check(sts["spec"]["replicas"] == sts["status"].get("readyReplicas") == 2, "need two ready collectors")
         proxy = RELEASE + "-ingress"
         if self.ingress_proxy["enabled"]:
             deployed = self.kubejson("deployment", proxy)
             check(deployed["spec"]["replicas"] == deployed["status"].get("readyReplicas") == 2,
                   "expected two ready ingress proxy replicas")
             check(self.ready_endpoints(RELEASE + "-vector") == pods,
-                  "expected both collector endpoints on the Vector Service")
+                  "collector endpoints differ from the Vector Service")
         if self.ingress_proxy["routeTraffic"]:
             public = self.ready_endpoints(RELEASE)
             check(len(public) == 2 and all(name and name.startswith(proxy + "-") for name in public),
@@ -519,9 +615,10 @@ class Environment:
                   "collector PVC is not bound to the selected class")
             volumes.add(pvc["spec"]["volumeName"])
             print(pod, p["spec"]["nodeName"], claim, pvc["spec"]["volumeName"])
-        check(len(nodes) == len(volumes) == 2, "collectors require distinct nodes and volumes")
+        check(len(nodes) == len(volumes) == len(pods), "collectors require distinct nodes and volumes")
         service = self.kubejson("svc", RELEASE)
-        if self.conn.get("nodebalancer_firewall_manual"):
+        self.check_service_profile(service)
+        if self.manual_nodebalancer_firewall():
             self.verify_nodebalancer_firewall(service)
         ingress = service["status"]["loadBalancer"].get("ingress", [])
         check(ingress, "NodeBalancer ingress is pending")
@@ -551,7 +648,7 @@ def main():
     if cmd == "apply":
         parser.add_argument("--plan-file", type=Path, required=True)
     if cmd == "deploy":
-        parser.add_argument("--profile", required=True, choices=["fixed"])
+        parser.add_argument("--profile", required=True, choices=["fixed", "integrated"])
     if cmd in ("smoke", "reconcile"):
         parser.add_argument("--run-id", required=cmd == "reconcile", type=archive.valid_run_id)
         parser.add_argument("--timeout", type=int, default=390)
@@ -566,6 +663,8 @@ def main():
         parser.add_argument("--delimiter", default="\t")
     a = parser.parse_args()
     env = Environment(a.env)
+    if cmd == "deploy":
+        check(a.profile == env.profile, "--profile must match the environment Helm values")
     if a.env != "customer" and not os.getenv("LINODE_TOKEN"):
         matching = [m for line in (ROOT / ".env").read_text().splitlines()
                     if (m := re.fullmatch(r"\s*(?:export\s+)?LINODE_TOKEN\s*=\s*(.+)", line))]

@@ -31,11 +31,20 @@
     },
     "profile": {
       "enum": [
-        "fixed"
+        "fixed", "integrated"
       ]
     },
     "receiverEnabled": {
       "type": "boolean"
+    },
+    "prometheus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "storageGiB"],
+      "properties": {
+        "image": {"type": "string", "minLength": 1},
+        "storageGiB": {"type": "integer", "minimum": 10}
+      }
     },
     "serviceType": {
       "enum": ["LoadBalancer", "ClusterIP"]
@@ -148,7 +157,7 @@
             }
           },
           "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
-          "then": {"required": ["serverAddress", "posts", "compressedBytes", "scaleDown"]}
+          "then": {"required": ["posts", "compressedBytes", "scaleDown"]}
         }
       },
       "if": {"properties": {"allowCollectorColocation": {"const": true}}},
@@ -243,7 +252,7 @@
     "prometheusTrigger": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["query", "threshold"],
+      "required": ["threshold"],
       "properties": {
         "query": {"type": "string", "minLength": 1},
         "threshold": {"type": "number", "exclusiveMinimum": 0}

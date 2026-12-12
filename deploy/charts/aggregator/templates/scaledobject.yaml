@@ -1,6 +1,6 @@
 {{- $auto := .Values.autoscaling -}}
 {{- $keda := $auto.keda -}}
-{{- if $keda.enabled }}
+{{- if and $keda.enabled (or .Values.receiverEnabled (eq .Values.profile "fixed")) }}
 {{- if not (and $auto.enabled .Values.receiverEnabled) }}
 {{- fail "autoscaling.keda requires autoscaling and a receiver" }}
 {{- end }}
@@ -39,14 +39,26 @@ spec:
           selectPolicy: Disabled
           {{- end }}
   triggers:
+    {{- $integrated := eq .Values.profile "integrated" }}
+    {{- $address := $keda.serverAddress }}
+    {{- if $integrated }}
+    {{- $address = printf "http://%s-prometheus.%s.svc:9090" .Release.Name .Release.Namespace }}
+    {{- end }}
+    {{- $metrics := dict "posts" "ds2_intake_posts_total" "compressed-bytes" "ds2_intake_compressed_bytes_total" }}
     {{- range $name, $metric := dict "posts" $keda.posts "compressed-bytes" $keda.compressedBytes }}
     - type: prometheus
       name: {{ $name }}
       metricType: AverageValue
       metadata:
-        serverAddress: {{ $keda.serverAddress | quote }}
-        query: {{ $metric.query | quote }}
-        threshold: {{ $metric.threshold | quote }}
+        serverAddress: {{ required "set the external Prometheus server address" $address | quote }}
+        {{- if $integrated }}
+        {{- $rate := printf "rate(%s{job=\"ds2-collectors\"}[2m])" (index $metrics $name) }}
+        {{- $up := `up{job="ds2-collectors"}` }}
+        query: {{ printf "sum(%s) and on() (min(%s) == 1) and on() (count(%s) == count(%s)) and on() (count(%s) >= %d)" $rate $up $rate $up $up (int $keda.minReplicas) | quote }}
+        {{- else }}
+        query: {{ required "set the PromQL query for each external Prometheus trigger" $metric.query | quote }}
+        {{- end }}
+        threshold: {{ $metric.threshold | toJson | quote }}
         ignoreNullValues: "false"
     {{- end }}
 {{- end }}

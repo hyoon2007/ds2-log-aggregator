@@ -4,27 +4,28 @@
 
 Terraform provisions LKE and Object Storage. Once the Helm `LoadBalancer` Service receives a NodeBalancer IPv4 address, the installer prints the DNS A record to create. The customer's DNS administrator creates the A record. cert-manager handles the DNS-01 TXT challenge and issues and renews the TLS certificate.
 
-For a new standard LKE cluster, the default profile runs one Vector collector on each of two Linode Shared CPU 4 GB workers. Each collector uses a `200Gi` PVC. Collector autoscaling and worker autoscaling are disabled by default. [Test results and remaining checks](TEST_RESULTS.en.md)
+The default for new installations is the `integrated` profile. The NodeBalancer forwards TCP 443 to two NGINX replicas. NGINX reaches Vector and the safe scale-down sidecar through the internal `aggregator-vector` Service. KEDA reads metrics from Prometheus and scales the OpenKruise StatefulSet. [Shared installation values](deploy/values/customer.yaml) · [Test results](TEST_RESULTS.en.md)
 
 ## Baseline sizing and assumptions
 
-| Resource | Customer default |
+| Item | Customer default |
 | --- | --- |
-| New LKE workers | Two `g6-standard-2` workers, each with two shared vCPUs and 4 GB of RAM. [Linode instance specifications](https://techdocs.akamai.com/linode-api/reference/get-linode-type) |
-| Vector | One collector per worker. The container requests `500m` CPU and `512Mi` memory, with limits of `2` CPU and `2Gi` memory. |
-| PVC and buffer | `pvcGiB: 200` requests `200Gi` from Kubernetes for each collector. `bufferBytes: 171798691840` caps the Vector disk buffer at `160GiB`. The remaining `40GiB` is available for filesystem overhead and other disk use. |
+| New standard LKE | Start with two Shared CPU 8GB `g6-standard-4` workers, each with four shared vCPUs and 8GB of RAM. The worker pool and collectors scale between two and eight. Each worker hosts one collector. [Linode instance pricing](https://www.akamai.com/cloud/pricing/cpu) |
+| Collector | Vector and the safe scale-down sidecar request `600m` CPU and `640Mi` memory combined per pod. |
+| Collector PVC | `200Gi` per collector. Vector's buffer limit is `160GiB`. The safe scale-down journal and filesystem share the remaining space. |
+| Prometheus | One replica requesting `500m` CPU and `1Gi` memory with a separate `20Gi` PVC. Scrapes run every 15 seconds. Retention is limited to 14 days or 16GB of TSDB sample blocks. |
+| Other components | OpenKruise, KEDA, and two NGINX replicas share these workers. Use an existing Grafana instance or install it separately. |
+| Initial PVC capacity | `2 × 200Gi + 20Gi = 420Gi`. Collector PVCs persist after scale-down, and volume charges continue until the volumes are removed. |
 
-An average of `4,630 hits/s` split evenly between two collectors gives `2,315 hits/s` per collector. The design target of `3,000 hits/s` per collector gives about 30% headroom over that average. Handling the `18,230 hits/s` peak requires a separate scaling configuration and validation of uneven traffic and scale-out delays. These numbers are planning estimates for Shared CPU 4 GB.
+Two evenly loaded collectors receive `2,315 hits/s` each at the expected average of `4,630 hits/s`. The design target of `3,000 hits/s` per collector adds about 30% headroom. At this sustained rate, `18,230 hits/s` peak traffic needs seven active collectors, or eight to tolerate one unavailable during the peak. New workers and volume attachments take time. Validate sustained throughput and distribution using the actual DS2 batch profile.
 
-The 48-line validation sample averaged about 2.6 kB per decompressed line. At one log line per hit, `3,000 hits/s` yields about 7.8 MB/s per collector. With an initially empty buffer and a complete Object Storage upload outage, `160GiB` holds approximately six hours of incoming data. Record size, Vector buffer metadata, and existing backlog affect the time it takes to fill the buffer. [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
+A sample averaged `2.6 kB` per uncompressed line. At one line per hit and `3,000 hits/s`, the input is about `7.8 MB/s`, or about six hours of theoretical backlog in an empty `160GiB` buffer. The safe scale-down journal accumulates hashes of unique records over the lifetime of a pod. On scale-down it reconciles the objects written by that pod. Treat the six-hour figure as a buffer estimate. Extrapolating from 200,000 unique synthetic records gives roughly `16GiB/day` of SQLite journal growth at `2,315 records/s` per collector. At that rate the journal approaches its `40Gi` of non-buffer space in about 2.5 days, before filesystem and WAL overhead. **Before sustained operation, measure growth with real inputs and validate how to bound the journal safely.** [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
 
-The baseline sizing excludes the safe scale-down sidecar, OpenKruise, KEDA, Prometheus, and Grafana. Safe scale-down adds one sidecar per collector. Its defaults are requests of `100m` CPU and `128Mi` memory and limits of `1` CPU and `512Mi` memory. Budget separately for CPU, RAM, and storage when running the OpenKruise and KEDA controllers, Prometheus scraping and retention, and Grafana on the same workers. [Collector autoscaling](#collector-autoscaling) · [Access Grafana on LKE](#access-grafana-on-lke)
-
-These defaults apply to new installations. When reusing LKE, check the type and capacity of the existing node pool. To enlarge an existing collector PVC, follow the separate Linode CSI offline expansion procedure. [Linode CSI deployment and volume expansion](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
+For an existing LKE cluster, the operator manages worker types and autoscaling limits. Follow the Linode CSI offline procedure for existing PVC expansion. [Linode CSI deployment and volume expansion](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
 ## Installation inputs
 
-Extract the package and start in `ds2-log-aggregator/`. On the installation workstation, use Terraform 1.9 or later within the 1.x series, Helm 3, a kubectl version compatible with the target LKE cluster, and Python 3.10 or later. DNS and certificate checks use `dig` and `openssl`. The workstation and cluster need access to the Terraform provider and container images, respectively. Keep the `customer` environment identifier and choose the cluster, bucket, and namespace names for your environment.
+Clone the repository or extract the archive and start at its root. On the installation workstation, use Terraform 1.9 or later within the 1.x series, Helm 3, a kubectl version compatible with the target LKE cluster, and Python 3.10 or later. DNS and certificate checks use `dig` and `openssl`. The workstation and cluster need access to the Terraform provider and container images, respectively. Keep the `customer` environment identifier and choose the cluster, bucket, and namespace names for your environment.
 
 ```sh
 cp infra/environments/customer/terraform.tfvars.example.json infra/environments/customer/terraform.local.json
@@ -37,14 +38,14 @@ python -m pip install -r scripts/requirements.txt
 
 | Input file or service | Required values |
 | --- | --- |
-| `terraform.local.json` | Linode account EUUID, region, cluster name and Kubernetes version, worker type, firewall and control plane ACL options, and the Object Storage bucket, region, endpoint, and retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
+| `terraform.local.json` | Linode account EUUID, region, cluster name and Kubernetes version, worker type and `worker_autoscaler` bounds, firewall and control plane ACL options, and the Object Storage bucket, region, endpoint, and retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
 | `connection.local.json` | Absolute path to the dedicated kubeconfig, context, namespace, and the public FQDN DS2 will use as `ingest_host`. Specify the Terraform state backend and, when using remote state, its dedicated HTTPS URL. |
-| `customer.local.yaml` | Bucket, HTTPS endpoint, S3 signing region, archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
+| `customer.local.yaml` | Bucket, HTTPS endpoint, S3 signing region, archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, `safeScaleDown.readerSecret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
 | DNS and certificates | Authoritative DNS provider and zone, the administrator who will create the A record, ACME contact details, and either the Secret reference for DNS API credentials that can create and remove challenge TXT records or the kind and name of an existing Issuer. |
 
 Provide the customer account's `LINODE_TOKEN` in the installation shell. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. Choose a backend that supports locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`, and provide its credentials through your operating environment. For local state, set `state_backend` to `local` and `state_url` to `null`. The customer manages access and backups for `.runtime/customer/terraform.tfstate`. Restrict access to state files and saved plans because they can contain credentials.
 
-Create a Basic authentication Secret for Vector with keys `username` and `password`, and an S3 writer Secret with keys `access_key` and `secret_key`. Keep the credential values in the customer's secret store and Kubernetes Secrets, and use the Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
+Create a Basic authentication Secret with keys `username` and `password`, plus S3 writer and reader Secrets with keys `access_key` and `secret_key`. Grant the writer upload access and the reader list and read access for the target prefix. Keep the credential values in the customer's secret store and Kubernetes Secrets, and use the Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
 
 ## Network options
 
@@ -53,15 +54,19 @@ Use the customer's own Linode account and Terraform state. Choose independently 
 | Option | Enabled | Disabled |
 | --- | --- | --- |
 | Control plane ACL | Keep `control_plane_acl_enabled` at its default of `true` and add approved administrator IPv4 CIDRs to `api_ipv4_cidrs` in the Terraform inputs. | For a new standard LKE cluster, set `control_plane_acl_enabled: false` and `api_ipv4_cidrs: []`. IP-based API restrictions are removed. Kubernetes authentication and authorization still apply. |
-| Cloud Firewall attachment | Use an existing customer firewall. For a new standard LKE cluster, set `firewall_label` and `worker_firewall_after_create_id` in the connection settings and `nodeBalancerFirewallId` in Helm. The two IDs must refer to the same firewall. | Set both firewall connection values to `null` and omit `nodeBalancerFirewallId` from Helm. The customer's account or platform defaults may still apply. |
+| Cloud Firewall attachment | Use an existing customer firewall. For the fixed profile on a new standard LKE cluster, set `firewall_label` and `worker_firewall_after_create_id` in the connection settings and `nodeBalancerFirewallId` in Helm. The two IDs must refer to the same firewall. | Set both firewall connection values to `null` and omit `nodeBalancerFirewallId` from Helm. The customer's account or platform defaults may still apply. |
 
-When you select Cloud Firewall for standard LKE, Terraform apply attaches the firewall to the new workers. Verify the worker attachments before deployment. Use `./scripts/protect-workers --env customer` if replacement workers need the firewall attached. Set `additional_tags` in the Terraform inputs if the customer wants organization tags on workers.
+When you select post-provision Cloud Firewall attachment in the fixed profile, Terraform apply attaches the firewall to the new workers. Verify the worker attachments before deployment. Use `./scripts/protect-workers --env customer` if replacement workers need the firewall attached. Set `additional_tags` in the Terraform inputs if the customer wants organization tags on workers.
 
 When you supply an existing LKE cluster ID, the customer manages its control plane policy and worker firewalls. To attach the customer firewall only to the NodeBalancer, set `nodeBalancerFirewallId` in Helm.
 
-For a new standard LKE cluster, you can also attach the same firewall to the NodeBalancer manually. Set `nodebalancer_firewall_manual: true`, `worker_firewall_after_create_id`, and `firewall_label` in `connection.local.json`. Omit `nodeBalancerFirewallId` from Helm. Once `expose` assigns an IP, attach the customer Cloud Firewall to the NodeBalancer with that IP. Run `expose` again to verify the attachment. In this mode the first `expose` reports a validation error while the attachment is pending. Pass that validation before running `deploy`.
+For the fixed profile on a new standard LKE cluster, you can also attach the same firewall to the NodeBalancer manually. Set `nodebalancer_firewall_manual: true`, `worker_firewall_after_create_id`, and `firewall_label` in `connection.local.json`. Omit `nodeBalancerFirewallId` from Helm. Once `expose` assigns an IP, attach the customer Cloud Firewall to the NodeBalancer with that IP. Run `expose` again to verify the attachment. In this mode the first `expose` reports a validation error while the attachment is pending. Pass that validation before running `deploy`.
 
 Allow approved DS2 and verification sources to reach the ingestion address on TCP 443. DNS-01 works with inbound TCP 80 closed. Allow cert-manager to reach ACME and the DNS provider API over HTTPS and to resolve the DNS challenge records. For zones with a CAA policy, check that `letsencrypt.org` is authorized to issue the certificate. [Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
+
+For integrated installations, use a customer-managed LKE Cloud Firewall Controller or an account default to attach the approved worker firewall when workers are added or replaced. The fixed profile supports `worker_firewall_after_create_id`. On existing LKE set `worker_autoscaler` to `null` and configure autoscaling on the selected pool outside this Terraform module. Use a persistent pool label for `nodeSelector`, including new nodes. Verify the specified NodeBalancer firewall with `expose`. [LKE network and firewall configuration](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
+
+For manual NodeBalancer firewall attachment in the integrated profile, set `nodebalancer_firewall_manual_id` to the approved ID and omit Helm's `nodeBalancerFirewallId`. Attach the firewall to the NodeBalancer identified by the IP from `expose`, then rerun `expose` to verify the attachment. Configure automatic worker firewall attachment independently.
 
 ## 1. NodeBalancer and the DNS A record
 
@@ -116,7 +121,7 @@ helm upgrade --install ds2-certificate-reloader reloader \
   --set reloader.watchGlobally=false,reloader.ignoreConfigMaps=true,reloader.reloadStrategy=annotations --wait
 ```
 
-Reloader runs in the customer namespace. If it is already installed there, set `certificate.reloaderDeployment` to the actual Deployment name. The Vector StatefulSet refers to `tlsSecret` and rolls the pods one at a time when that Secret changes. [Install cert-manager with Helm](https://cert-manager.io/docs/installation/helm/) · [Reloader Helm settings](https://docs.stakater.com/reloader/latest/reference/helm-values.html)
+Reloader runs in the customer namespace. If it is already installed there, set `certificate.reloaderDeployment` to the actual Deployment name. In the integrated profile, Reloader rolls NGINX when `tlsSecret` changes. The sidecars load the new certificate on subsequent TLS connections without restarting the collectors. [Install cert-manager with Helm](https://cert-manager.io/docs/installation/helm/) · [Reloader Helm settings](https://docs.stakater.com/reloader/latest/reference/helm-values.html)
 
 ### Choose a DNS-01 Issuer
 
@@ -136,12 +141,12 @@ cmctl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" renew ds2-dns01-staging
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-staging -w
 ```
 
-## 3. Issue the production certificate and deploy Vector
+## 3. Issue the production certificate and deploy the integrated profile
 
-Create the Basic authentication and S3 writer Secrets in the namespace prepared by `expose`. The default names are `ds2-ingest-basic` and `ds2-archive-writer`. If you changed them in your inputs, use the selected names. Run `kubectl get storageclass` to check that the class named in `storageClass` uses the `Retain` PV reclaim policy. Run the commands below after the customer's A record has propagated. On a new managed-TLS installation, `deploy` configures the Issuer reference and `Certificate` in the same Helm release. Once the `Certificate` is `Ready` and the TLS Secret holds the certificate and key, it deploys Vector behind the same Service. On a rerun against a running managed StatefulSet, it skips the stage that would disable the collectors.
+Create the Basic authentication, S3 writer, and S3 reader Secrets in the namespace prepared by `expose`. The default names are `ds2-ingest-basic`, `ds2-archive-writer`, and `ds2-archive-reader`. If you changed them in your inputs, use the selected names. Run `kubectl get storageclass` to check that the class named in `storageClass` uses the `Retain` PV reclaim policy. Run the commands below after the customer's A record has propagated. On a new managed-TLS installation, `deploy` configures the Issuer reference and `Certificate` in the same Helm release. Once the `Certificate` is `Ready` and the TLS Secret holds the certificate and key, it deploys NGINX, the internal collectors, and Prometheus behind the same endpoint. The installer installs OpenKruise 1.9.2 and KEDA 2.21.0 via Helm, or uses compatible existing installations after checking CRDs and the external metrics API. Helm and CRD operations require cluster-wide privileges. Confirm the Kubernetes version against both tools' support and integration checks before customer approval. On a rerun against a running managed StatefulSet, it skips the stage that would disable the collectors.
 
 ```sh
-./scripts/deploy --env customer --profile fixed
+./scripts/deploy --env customer --profile integrated
 ./scripts/verify --env customer
 ```
 
@@ -152,22 +157,22 @@ Create the Basic authentication and S3 writer Secrets in the namespace prepared 
 ./scripts/reconcile --env customer --run-id baseline-001 --timeout 390
 ```
 
-Set the DS2 Custom HTTPS destination to `https://<customer-ingestion-FQDN>/ds2`. If you changed the Helm `path`, use that path. Under `.runtime/customer/runs/<run-id>/`, `responses.jsonl` records request responses and `report.json` records the comparison with archived data. The Object Storage path is `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/`, and the partition uses UTC. Batches use a default threshold of `50,000,000` bytes or `300` seconds. Each collector batches separately, so several `.log.gz` objects can share an hourly partition.
+Set the DS2 Custom HTTPS destination to `https://<customer-ingestion-FQDN>/ds2`. If you changed the Helm `path`, use that path. Under `.runtime/customer/runs/<run-id>/`, `responses.jsonl` records request responses and `report.json` records the comparison with archived data. The Object Storage path is `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/collector=<pod-uid>/`, and the partition uses UTC. Batches use a default threshold of `50,000,000` bytes or `300` seconds. Each collector batches separately, so several `.log.gz` objects can share an hourly partition.
 
 For an existing manual TLS installation, set `certificate.enabled: false` and use the current `tlsSecret`. Before switching to automatic renewal, plan the transition for the current certificate, Secret ownership, and the new `Certificate` resource.
 
-### Optional NGINX error handling
+NGINX returns HTTP `503` for upstream `502` and `504` responses. If a collector persisted a request and lost the response, a DS2 retry can create duplicates. Check DS2 batching against the sidecar's per-request limits of 8MiB gzip, 32MiB decompressed and 50,000 records. [Retry test results](TEST_RESULTS.en.md)
 
-By default, NodeBalancer sends traffic directly to Vector. To have NGINX translate upstream `502` and `504` into `503`, first set `ingressProxy.enabled: true` and `ingressProxy.routeTraffic: false`, then run the same `deploy` command. Confirm both NGINX pods are Ready and pass independent TLS and delivery checks. Set `ingressProxy.routeTraffic: true` and deploy again. The public Service then selects NGINX. If a collector preserves the payload but the response is lost, the sender can retry and the archived data can contain duplicates. [Retry test results](TEST_RESULTS.en.md#failures-and-retries)
+An existing fixed installation may keep using `deploy/values/customer-fixed.yaml` and `worker_autoscaler: null`. Install the integrated profile in a separate namespace. Plan to empty the fixed collectors' buffers and switch the endpoint before replacing an existing fixed deployment.
 
 ## Renewal checks and troubleshooting
 
-Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader detects changes to the TLS Secret and rolls StatefulSet pods one at a time while the pods continue using their PVCs. To test renewal, compare PVC UIDs before and after the rollout, check each pod's certificate serial number, check public TLS from an approved network, and verify that a new synthetic request reaches Object Storage. Add alerts for the public certificate expiry and `Certificate` issuance failures to customer monitoring.
+Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader rolls NGINX when the TLS Secret changes. The sidecars serve the new certificate on subsequent connections with the same collector pods and PVCs. To test renewal, compare pod and PVC UIDs, verify certificate fingerprints, and confirm that a new synthetic request reaches Object Storage. Add alerts for the public certificate expiry and `Certificate` issuance failures to customer monitoring.
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate aggregator \
   -o custom-columns=NAME:.metadata.name,REVISION:.status.revision,RENEWAL:.status.renewalTime,EXPIRES:.status.notAfter
-kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" rollout status statefulset/aggregator --timeout=10m
+kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" rollout status deployment/aggregator-ingress --timeout=10m
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get pvc \
   -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,PV:.spec.volumeName
 ./scripts/verify --env customer
@@ -195,12 +200,12 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get secret "$TLS_SECRET_NAM
 | `expose` is waiting for an IP | Use `kubectl describe service aggregator` to inspect LKE CCM events and review the customer firewall settings. Run `expose` again after IP assignment. |
 | DNS points to a different address | Use `dig` to compare public A and AAAA answers with the authoritative DNS response. Confirm the expected IPv4 address and rerun `deploy` after the DNS TTL has passed. |
 | The certificate does not become `Ready` in time | In the customer namespace, run `kubectl describe certificate aggregator` and `kubectl get certificaterequests,orders,challenges`. Check DNS API permissions, TXT propagation, CAA records, and CNAME delegation. Fix the problem and rerun the installation command. |
-| The public endpoint still serves the old certificate after a Secret update | Check Reloader Deployment status and logs plus StatefulSet events. Check each pod's TLS response. If needed, roll the same StatefulSet one pod at a time and rerun `verify`. |
+| The public endpoint still serves the old certificate after a Secret update | Check Reloader and NGINX Deployment status, the mounted Secret, and sidecar logs. Rerun `verify` to check the public endpoint. |
 | The NodeBalancer IPv4 address changes | Run `expose` to read the new address, update the customer's A record, then run `verify`. If the hostname stays the same, certificate renewal continues with the existing DNS-01 configuration. |
 
 ## Access Grafana on LKE
 
-The `fixed` profile deploys two Vector collectors. For monitoring, use Prometheus and Grafana installed separately in customer LKE or the customer's existing instances. One Grafana pod can display metrics for multiple nodes and collectors using Prometheus as its data source.
+The integrated profile includes Prometheus. Connect the customer's Grafana to it through an authenticated internal route, or install Grafana separately as part of the customer's monitoring setup.
 
 For a Grafana instance exposed by an internal `ClusterIP` Service, use port forwarding from an administrative workstation that can reach the Kubernetes API and has permission to read Services and port-forward in the target namespace. Use the customer's `KUBECONFIG` and `DS2_CONTEXT`. Replace the example namespace and Service name with the actual values. Set `GRAFANA_SERVICE_PORT` to the Service's HTTP port in `spec.ports[].port`.
 
@@ -219,17 +224,22 @@ Keep the port-forward terminal open, then open Grafana on the same workstation a
 
 If several operators need access without port forwarding, route the customer's VPN or application access gateway to the Grafana Service. Use a customer internal DNS name, HTTPS, authentication, and viewer permissions. Keep the operator access path separate from the DS2 ingestion endpoint.
 
-### Collector autoscaling
+## Check autoscaling and Prometheus
 
-The default installation uses two collectors. To enable KEDA, set `autoscaling.enabled` and `autoscaling.keda.enabled` in a separate Helm overlay. Set `autoscaling.keda.serverAddress` to the Prometheus address. For `posts` and `compressedBytes`, specify a PromQL query returning aggregate load per second and the target value for one collector. The collector sidecar exposes `ds2_intake_posts_total` and `ds2_intake_compressed_bytes_total` on `drain-metrics`. It counts an authenticated POST when responding and counts compressed bytes for gzip bodies read to completion.
+In `deploy/values/customer.yaml`, the initial per-collector targets are `5` authenticated POSTs/s or `3,000,000` gzip bytes/s. The latter assumes `3,000 hits/s × 1,000 bytes/hit`. Tune both when real DS2 batch sizes and compression ratios are available. The KEDA queries average two minutes and treat missing series or failed scrapes as unavailable, which prevents scale-down. After 30 minutes of stabilization, KEDA requests one removal at a time. OpenKruise removes the collector from readiness and holds deletion while the sidecar compares the journal with stored logs. The LKE autoscaler skips the collector's worker until that pod has been removed. [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
 
-Configure healthy KEDA queries to return zero when idle, and an empty result or error when metrics are unavailable. The tested profile that enables `safeScaleDown.enabled` and `autoscaling.keda.scaleDown.enabled` uses a separate `ClusterIP` release with an existing TLS Secret. It requires OpenKruise, `safeScaleDown.readerSecret`, and a sidecar image available from an OCI registry. Build the image from `services/collector-drain/Dockerfile`, publish it to a customer-approved registry, and set `safeScaleDown.image` to its digest. Verify this profile separately from the fixed public installation and check thresholds and stabilization windows in the target environment. [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
+```sh
+kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get scaledobject,hpa,pod,pvc
+kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward --address 127.0.0.1 service/aggregator-prometheus 9090:9090
+```
+
+In the [local Prometheus UI](http://127.0.0.1:9090), inspect `up{job="ds2-collectors"}`, `ds2_collector_draining`, and `rate(ds2_intake_compressed_bytes_total[2m])`. If archive reads or reconciliation block scale-down, inspect sidecar logs and reader permissions, and retain the PVC and journal. Include journal size, DS2 responses, archive reconciliation, and worker scaling in the acceptance test before directing sustained traffic to the deployment.
 
 ## Publish the image through GitHub and GHCR
 
 After approval to publish, upload the extracted package contents to the GitHub repository root. Include `.github/workflows/`, `.gitignore`, and `infra/.terraform.lock.hcl`. Keep `.env`, kubeconfigs, Terraform state and plans, actual environment inputs, and raw logs in the customer environment. To grant reuse, modification, or redistribution rights for project code, the rights holder chooses a license and adds `LICENSE` at the repository root. [Licensing a GitHub repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
 
-The source repository maintainer publishes the image once per release. Customers installing the same version use its shared digest in their own Helm inputs. Set each customer's domain, bucket, and region in their installation inputs. An existing installation switches versions when its Helm image digest changes.
+The source repository maintainer publishes the image once per release. Customers installing the same version use its shared digest in their own Helm inputs. Set each customer's domain, bucket, and region in their installation inputs. Before changing the image or collector settings in a running installation, validate archive reconciliation and the rollout with the existing PVCs. Replacement pods refuse to take over an unverified journal.
 
 1. With `.github/workflows/publish-collector-drain.yml` on the default branch, select **Actions → Build and publish collector-drain → Run workflow**. Enter a new version in the form `v1.0.0`. The default `publish=false` builds a `linux/amd64` image and runs the sidecar unit tests inside the container. [Run a GitHub Actions workflow manually](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow)
 2. After image publication is approved, run with `publish=true`. This publishes the built and tested image to `ghcr.io/<repository-owner>/collector-drain:<version>` using the workflow's `GITHUB_TOKEN`. If a package with that name already exists, grant this repository's Actions write access in the package settings. Copy the published `ghcr.io/.../collector-drain@sha256:...` reference from the run **Summary**. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [GitHub package access for Actions](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#ensuring-workflow-access-to-your-package)
@@ -237,9 +247,13 @@ The source repository maintainer publishes the image once per release. Customers
 
 ## Pull the sidecar image on LKE
 
-The shared Helm example pins the public `v0.1.0` image in `safeScaleDown.image`. The example configures the sidecar for an isolated `ClusterIP` release with an existing TLS Secret. To enable KEDA-driven scale-down, also follow the collector autoscaling settings above. [Shared safe scale-down Helm example](examples/safe-scale-down.yaml) · [Public GHCR package](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
+The integrated profile pins public version `v0.2.0` at the following address. LKE pulls the image during installation. Customers can install without running the publishing workflow. [Shared Helm values](deploy/values/customer.yaml) · [Public GHCR package](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
-When the public GHCR digest is set in `safeScaleDown.image`, LKE workers pull it from `ghcr.io` without authentication. The sidecar is disabled in the default `fixed` profile. The workflow targets `linux/amd64`, so make sure the workers using this image have `kubernetes.io/arch` set to `amd64`. [Pull public GitHub container images](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes container images](https://kubernetes.io/docs/concepts/containers/images/)
+```text
+ghcr.io/hyoon2007/collector-drain@sha256:c6bcaf6a58dafbd6bdc6b9c1932f617c131da6f9b492980f133089b55b52f831
+```
+
+When the public GHCR digest is set in `safeScaleDown.image`, LKE workers pull it from `ghcr.io` without authentication. The default `integrated` profile includes the public image digest. The workflow targets `linux/amd64`, so make sure the workers using this image have `kubernetes.io/arch` set to `amd64`. [Pull public GitHub container images](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes container images](https://kubernetes.io/docs/concepts/containers/images/)
 
 After the customer deployment is approved, use the actual cluster context and the isolated release namespace. Once the pod is created, use `describe` to look for `Pulled` or `ImagePullBackOff` in Events and use `get` to check the `imageID` of each container. If the pull fails, check worker connectivity to `ghcr.io`, package visibility, the digest, and the image architecture.
 
@@ -252,7 +266,9 @@ kubectl --context "$DS2_CONTEXT" -n "$DRAIN_NAMESPACE" get pod "$DRAIN_POD" \
 
 ## Local validation results
 
-Validation ran on December 11, 2026 KST with Helm 3.15.3, kind 0.30.0 running Kubernetes 1.32.8, cert-manager 1.19.6, Reloader Helm chart 2.2.21, and Vector 0.63.0.
+Integrated-profile validation ran on December 12, 2026 KST on local Kind Kubernetes 1.36.4. Helm lint and rendering, five mock Terraform plans, 26 Python unit tests, and a Kubernetes server-side dry run passed. Two OpenKruise collectors became ready on distinct nodes. The 20Gi Prometheus claim and two 200Gi collector claims bound. Eight synthetic gzip POSTs through NGINX returned HTTP 200. All 24 lines in two `.log.gz` objects in mock S3 matched, with zero missing, duplicate, or changed records. Prometheus scraped both collectors. The local host required a reduced 300MB Vector buffer for this test. Real LKE, customer DNS, and sustained customer traffic validation require separate approval.
+
+Earlier fixed-profile validation ran on December 11, 2026 KST with Helm 3.15.3, kind 0.30.0 running Kubernetes 1.32.8, cert-manager 1.19.6, Reloader Helm chart 2.2.21, and Vector 0.63.0.
 
 | Check | Result |
 | --- | --- |
@@ -273,7 +289,7 @@ terraform -chdir=infra init -backend=false
 terraform -chdir=infra validate
 terraform -chdir=infra test
 helm lint --strict deploy/charts/aggregator -f deploy/values/customer.yaml \
-  --kube-version 1.32.8 --set-string certificate.dnsName=logs.customer.example
+  --kube-version 1.36.4 --set-string certificate.dnsName=logs.customer.example,ingressProxy.upstreamServerName=logs.customer.example
 python tests/local_smoke.py --vector /path/to/vector --evidence-dir /tmp/ds2-customer-validation
 ```
 
