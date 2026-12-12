@@ -3,6 +3,7 @@
 from collections import Counter
 from http.client import HTTPException, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Lock, Thread
 import base64
 import gzip
@@ -245,13 +246,41 @@ class Status(Handler):
             self.reply(404)
 
 
+class TLSReceiver(ThreadingHTTPServer):
+    def __init__(self, address, cert, key, logger):
+        self.logger = logger
+        self.certificate_files = (Path(cert), Path(key))
+        self.loaded = None
+        self.reload_certificate()
+        super().__init__(address, Intake)
+
+    def reload_certificate(self):
+        # Kubernetes replaces the Secret projection symlink on rotation. Resolve
+        # the files before reading them and swap contexts only after both load.
+        files = tuple(path.resolve(strict=True) for path in self.certificate_files)
+        if files != self.loaded:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(*files)
+            self.context = context
+            self.loaded = files
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            try:
+                self.reload_certificate()
+            except OSError as error:
+                self.logger.warning("Keeping the active TLS certificate after a reload error: %s", error)
+            return self.context.wrap_socket(connection, server_side=True, do_handshake_on_connect=False), address
+        except BaseException:
+            connection.close()
+            raise
+
+
 def serve(gate, journal, logger, *, path, username, password, cert, key, vector_port,
           intake=("0.0.0.0", 8443), status=("0.0.0.0", 9690), upstream_timeout=10):
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain(cert, key)
-    receiver = ThreadingHTTPServer(intake, Intake)
-    receiver.socket = tls.wrap_socket(receiver.socket, server_side=True, do_handshake_on_connect=False)
+    receiver = TLSReceiver(intake, cert, key, logger)
     observer = ThreadingHTTPServer(status, Status)
     intake_metrics = IntakeMetrics()
     for server in (receiver, observer):

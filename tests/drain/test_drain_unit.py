@@ -4,11 +4,17 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 import gzip
+import logging
+import shutil
+import socket
+import ssl
+import subprocess
 import unittest
 
 from archive import Journal, digest, initialize
-from gateway import Gate, record_counts
+from gateway import Gate, TLSReceiver, record_counts
 
 
 class Stored:
@@ -20,6 +26,38 @@ class Stored:
 
 
 class Safety(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is needed to generate test certificates")
+    def test_tls_uses_the_rotated_secret_without_restarting_the_server(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for revision in ("first", "second"):
+                version = root / revision
+                version.mkdir()
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                                "-days", "1", "-subj", "/CN=localhost", "-keyout", version / "tls.key",
+                                "-out", version / "tls.crt"], check=True, capture_output=True)
+            (root / "current").symlink_to("first")
+            logger = logging.getLogger(__name__)
+            with TLSReceiver(("127.0.0.1", 0), root / "current/tls.crt", root / "current/tls.key", logger) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    client = ssl.create_default_context(cafile=str(root / "first/tls.crt"))
+                    client.load_verify_locations(cafile=str(root / "second/tls.crt"))
+                    for revision in ("first", "second"):
+                        (root / "next").symlink_to(revision)
+                        (root / "next").replace(root / "current")
+                        with socket.create_connection(server.server_address, timeout=2) as connection:
+                            with client.wrap_socket(connection, server_hostname="localhost") as tls:
+                                expected = ssl.PEM_cert_to_DER_cert((root / revision / "tls.crt").read_text())
+                                self.assertEqual(tls.getpeercert(binary_form=True), expected)
+                                tls.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                                with tls.makefile("rb") as reply:
+                                    self.assertTrue(reply.read().startswith(b"HTTP/1.1 501"))
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=2)
+
     def test_counts_exact_bytes_and_multiplicity(self):
         with TemporaryDirectory() as directory, closing(Journal(directory, "a")) as journal:
             body = gzip.compress(b"same\r\nsame\r\n\nlast")
