@@ -14,4 +14,7 @@ certificate:
   # For a chart-managed Issuer, see the customer README for acme.dns01.
 basicSecret: ds2-ingest-basic
 s3Secret: ds2-archive-writer
+pvcGiB: 200
+# 160 GiB leaves 40 GiB of the PVC outside the Vector buffer budget.
+bufferBytes: 171798691840
 # Set nodeBalancerFirewallId to the approved customer Cloud Firewall ID to attach it.

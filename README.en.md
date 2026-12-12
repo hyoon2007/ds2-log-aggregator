@@ -4,7 +4,23 @@
 
 Terraform provisions LKE and Object Storage. Once the Helm `LoadBalancer` Service receives a NodeBalancer IPv4 address, the installer prints the DNS A record to create. The customer's DNS administrator creates the A record. cert-manager handles the DNS-01 TXT challenge and issues and renews the TLS certificate.
 
-The default profile runs two Vector collectors on separate workers in standard LKE, with one 50 GiB PVC per collector. Collector autoscaling and worker autoscaling are disabled by default. [Test results and remaining checks](TEST_RESULTS.en.md)
+For a new standard LKE cluster, the default profile runs one Vector collector on each of two Linode Shared CPU 4 GB workers. Each collector uses a `200Gi` PVC. Collector autoscaling and worker autoscaling are disabled by default. [Test results and remaining checks](TEST_RESULTS.en.md)
+
+## Baseline sizing and assumptions
+
+| Resource | Customer default |
+| --- | --- |
+| New LKE workers | Two `g6-standard-2` workers, each with two shared vCPUs and 4 GB of RAM. [Linode instance specifications](https://techdocs.akamai.com/linode-api/reference/get-linode-type) |
+| Vector | One collector per worker. The container requests `500m` CPU and `512Mi` memory, with limits of `2` CPU and `2Gi` memory. |
+| PVC and buffer | `pvcGiB: 200` requests `200Gi` from Kubernetes for each collector. `bufferBytes: 171798691840` caps the Vector disk buffer at `160GiB`. The remaining `40GiB` is available for filesystem overhead and other disk use. |
+
+An average of `4,630 hits/s` split evenly between two collectors gives `2,315 hits/s` per collector. The design target of `3,000 hits/s` per collector gives about 30% headroom over that average. Handling the `18,230 hits/s` peak requires a separate scaling configuration and validation of uneven traffic and scale-out delays. These numbers are planning estimates for Shared CPU 4 GB.
+
+The 48-line validation sample averaged about 2.6 kB per decompressed line. At one log line per hit, `3,000 hits/s` yields about 7.8 MB/s per collector. With an initially empty buffer and a complete Object Storage upload outage, `160GiB` holds approximately six hours of incoming data. Record size, Vector buffer metadata, and existing backlog affect the time it takes to fill the buffer. [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
+
+The baseline sizing excludes the safe scale-down sidecar, OpenKruise, KEDA, Prometheus, and Grafana. Safe scale-down adds one sidecar per collector. Its defaults are requests of `100m` CPU and `128Mi` memory and limits of `1` CPU and `512Mi` memory. Budget separately for CPU, RAM, and storage when running the OpenKruise and KEDA controllers, Prometheus scraping and retention, and Grafana on the same workers. [Collector autoscaling](#collector-autoscaling) · [Access Grafana on LKE](#access-grafana-on-lke)
+
+These defaults apply to new installations. When reusing LKE, check the type and capacity of the existing node pool. To enlarge an existing collector PVC, follow the separate Linode CSI offline expansion procedure. [Linode CSI deployment and volume expansion](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
 ## Installation inputs
 

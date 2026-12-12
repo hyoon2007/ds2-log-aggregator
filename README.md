@@ -4,7 +4,23 @@
 
 Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Service에 NodeBalancer IPv4가 할당되면 설치 스크립트가 A 레코드를 안내한다. 고객 DNS 담당자가 A 레코드를 등록하고, cert-manager는 DNS-01 검증에 필요한 TXT와 TLS 인증서의 발급·갱신을 처리한다.
 
-기본 프로파일은 표준 LKE에서 Vector 수집기 2대와 각 수집기용 50GiB PVC를 사용한다. 두 수집기를 서로 다른 워커에 배치한다. 수집기와 워커의 자동확장은 기본값에서 꺼져 있다. [시험 결과와 미검증 항목](TEST_RESULTS.md)
+신규 표준 LKE의 기본 프로파일은 Linode Shared CPU 4GB 워커 2대에 Vector 수집기를 한 대씩 배치한다. 각 수집기는 `200Gi` PVC를 사용한다. 수집기와 워커의 자동확장은 기본값에서 꺼져 있다. [시험 결과와 미검증 항목](TEST_RESULTS.md)
+
+## 기본 사양과 산정 근거
+
+| 항목 | 고객 기본값 |
+| --- | --- |
+| 신규 LKE 워커 | `g6-standard-2` 2대. 대당 공유 vCPU 2개와 RAM 4 GB를 제공한다. [Linode 인스턴스 사양](https://techdocs.akamai.com/linode-api/reference/get-linode-type) |
+| Vector | 워커당 1대. 컨테이너 자원 요청은 `500m` CPU와 `512Mi` 메모리이고 제한은 CPU `2`와 메모리 `2Gi`다. |
+| PVC와 버퍼 | 수집기당 `pvcGiB: 200`으로 Kubernetes에 `200Gi`를 요청한다. `bufferBytes: 171798691840`은 `160GiB`로, PVC의 80%를 Vector 디스크 버퍼에 할당하고 나머지 `40GiB`를 파일시스템과 기타 사용량에 남긴다. |
+
+평균 `4,630 hits/s`를 두 수집기에 균등 배분하면 대당 `2,315 hits/s`다. 대당 `3,000 hits/s`는 이 평균에 약 30% 여유를 둔 설계 목표다. 피크 `18,230 hits/s`를 처리하려면 별도로 확장 구성을 갖추고, 파드별 유입 쏠림과 증설 지연을 반영해 검증한다. 이 수치들은 Shared CPU 4GB의 용량을 산정하기 위한 가정이다.
+
+검증에 사용한 48줄 표본에서 압축 해제 후 한 줄은 평균 약 2.6 kB였다. `hit`당 한 줄을 가정하면 대당 `3,000 hits/s`에서 약 7.8 MB/s가 쌓인다. 처음에 버퍼가 비어 있고 Object Storage 업로드가 완전히 중단되면 `160GiB`는 약 6시간 분량이다. 실제 버퍼가 차는 시간은 레코드 크기, Vector의 버퍼 메타데이터와 기존 적체량에 따라 달라진다. [Vector 디스크 버퍼](https://vector.dev/docs/architecture/buffering-model/)
+
+안전 축소 사이드카, OpenKruise, KEDA, Prometheus와 Grafana는 이 기본 사양의 용량 산정에서 제외했다. 안전 축소를 켜면 수집기마다 사이드카가 추가된다. 사이드카의 기본 자원 요청은 `100m` CPU와 `128Mi` 메모리이고 제한은 CPU `1`과 메모리 `512Mi`다. OpenKruise와 KEDA 컨트롤러, Prometheus 수집·보존, Grafana를 같은 워커에서 운영할 때는 CPU·RAM과 디스크를 별도로 산정한다. [수집기 자동확장 설정](#수집기-자동확장-설정) · [LKE에서 실행 중인 Grafana 접속](#lke에서-실행-중인-grafana-접속)
+
+이 값은 신규 설치에 적용하는 기본값이다. 기존 LKE를 재사용하는 경우 워커 유형과 용량은 기존 노드 풀에서 확인한다. 기존 수집기의 PVC를 늘리는 경우 Linode CSI의 오프라인 확장 절차를 별도로 따른다. [Linode CSI 배포와 볼륨 확장](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
 ## 설치 입력
 

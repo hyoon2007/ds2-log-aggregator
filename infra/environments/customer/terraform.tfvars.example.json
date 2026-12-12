@@ -8,7 +8,7 @@
     "additional_tags": [],
     "existing_cluster_id": "REPLACE_EXISTING_CLUSTER_ID_OR_NULL",
     "kubernetes_version": "REPLACE_LKE_VERSION",
-    "worker_type": "g6-standard-4",
+    "worker_type": "g6-standard-2",
     "control_plane_acl_enabled": true,
     "api_ipv4_cidrs": ["192.0.2.1/32"],
     "worker_firewall_id": null,
