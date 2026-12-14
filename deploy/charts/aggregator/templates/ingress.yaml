@@ -30,7 +30,11 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}-ingress
       annotations:
+        {{- if .Values.ingressProxy.upstream }}
+        checksum/config: {{ include "aggregator.nginxUpstreamConfig" . | sha256sum }}
+        {{- else }}
         checksum/config: {{ include (print $.Template.BasePath "/ingress-config.yaml") . | sha256sum }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -72,7 +76,7 @@ spec:
             {{- end }}
       volumes:
         - name: config
-          configMap: {name: {{ .Release.Name }}-ingress}
+          configMap: {name: {{ include "aggregator.ingressConfigName" . }}}
         - name: tls
           secret: {secretName: {{ .Values.tlsSecret }}, defaultMode: 0440}
         - name: tmp

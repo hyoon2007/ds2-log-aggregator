@@ -1,4 +1,4 @@
-"""TLS intake gate. Register each forwarded record durably before sending it to Vector."""
+"""TLS intake gate with the selected drain strategy."""
 
 from collections import Counter
 from http.client import HTTPException, HTTPConnection
@@ -29,6 +29,7 @@ class Gate:
         self.inflight = 0
         self.max_inflight = max_inflight
         self.freshness = freshness
+        self.drain_issue = None
 
     def healthy(self):
         with self.lock:
@@ -65,6 +66,17 @@ class Gate:
         with self.lock:
             return self.available(), self.sealed, self.inflight
 
+    def set_drain_issue(self, issue):
+        with self.lock:
+            self.drain_issue = issue
+
+    def drain_metrics(self):
+        with self.lock:
+            reason = self.drain_issue
+        if reason:
+            return f'ds2_collector_scale_down_blocked{{reason="{reason}"}} 1\n'
+        return 'ds2_collector_scale_down_blocked{reason="none"} 0\n'
+
 
 class IntakeMetrics:
     def __init__(self):
@@ -91,21 +103,29 @@ class IntakeMetrics:
         return "\n".join(lines) + "\n"
 
 
-def record_counts(body, encoding):
+def validated_body(body, encoding):
     if encoding == "gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(body)) as contents:
             body = contents.read(MAX_EXPANDED + 1)
         if len(body) > MAX_EXPANDED:
             raise ValueError("inflated body is too large")
     if not body:
-        return Counter()
+        return None
     if body.endswith(b"\n"):
         body = body[:-1]
     if body.count(b"\n") >= MAX_RECORDS:
         raise ValueError("too many records")
+    return body
+
+
+def record_counts(body, encoding):
+    return count_records(validated_body(body, encoding))
+
+
+def count_records(body):
     # Vector's character-delimited framer removes only LF. Preserve CR, blank
     # frames and arbitrary bytes, including the final frame without a newline.
-    return Counter(digest(line) for line in body.split(b"\n"))
+    return Counter(digest(line) for line in body.split(b"\n")) if body is not None else Counter()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -196,14 +216,15 @@ class Intake(Handler):
                 payload = self.body()
                 if encoding == "gzip":
                     self.server.intake_metrics.gzip_body(len(payload))
-                records = record_counts(payload, encoding)
+                expanded = validated_body(payload, encoding)
             except (ValueError, OSError, EOFError, zlib.error):
                 self.reply(400, close=True)
                 return
             upstream = HTTPConnection("127.0.0.1", self.server.vector_port, timeout=self.server.upstream_timeout)
             try:
                 upstream.connect()
-                self.server.journal.record(records)
+                if self.server.journal is not None:
+                    self.server.journal.record(count_records(expanded))
                 upstream.request("POST", self.path, payload, headers={
                     "Authorization": self.server.auth.decode("latin1"),
                     "Content-Encoding": encoding,
@@ -240,6 +261,7 @@ class Status(Handler):
             body = (f"ds2_collector_accepting {int(available)}\n"
                     f"ds2_collector_draining {int(sealed)}\n"
                     f"ds2_collector_in_flight {inflight}\n"
+                    f"{self.server.gate.drain_metrics()}"
                     f"{self.server.intake_metrics.render()}").encode()
             self.reply(200, body, content_type="text/plain; version=0.0.4")
         else:

@@ -27,7 +27,7 @@ import archive
 ROOT = Path(__file__).resolve().parents[1]
 INFRA = ROOT / "infra"
 CHART = ROOT / "deploy/charts/aggregator"
-RELEASE = "aggregator"
+DEFAULT_RELEASE = "aggregator"
 PROFILE_ANNOTATION = "ds2.aggregator.io/profile"
 FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-id"
 LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
@@ -87,6 +87,9 @@ class Environment:
         self.varfile = directory / "terraform.local.json"
         self.target = read(self.varfile)["target"]
         self.conn = read(directory / "connection.local.json")
+        self.release = self.conn.get("release_name", DEFAULT_RELEASE)
+        check(isinstance(self.release, str) and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?", self.release),
+              "release_name must be a lowercase DNS label of at most 52 characters")
         self.values_file = ROOT / f"deploy/values/{name}.local.yaml"
         self.values = yaml.safe_load((CHART / "values.yaml").read_text())
         overrides = yaml.safe_load(self.values_file.read_text())
@@ -349,26 +352,26 @@ class Environment:
         self.kubernetes_context(stage_kubeconfig=stage_kubeconfig)
         self.kubejson("nodes")
         namespace = self.find_resource("namespace", self.conn["namespace"])
-        service = self.find_resource("svc", RELEASE) if namespace else None
+        service = self.find_resource("svc", self.release) if namespace else None
         if not service:
-            run(self.helm + ["install", RELEASE, str(CHART), *self.chart_options(),
+            run(self.helm + ["install", self.release, str(CHART), *self.chart_options(),
                              "--set", "receiverEnabled=false,certificate.enabled=false",
                              "--create-namespace", "--wait", "--timeout", "10m"])
-            service = self.kubejson("svc", RELEASE)
+            service = self.kubejson("svc", self.release)
         if self.name == "customer":
             self.check_release_owner(service)
             self.check_service_profile(service)
             if not service.get("status", {}).get("loadBalancer", {}).get("ingress"):
-                run(self.kube + ["wait", f"service/{RELEASE}", "--timeout=10m",
+                run(self.kube + ["wait", f"service/{self.release}", "--timeout=10m",
                                  "--for=jsonpath={.status.loadBalancer.ingress}"])
-                service = self.kubejson("svc", RELEASE)
+                service = self.kubejson("svc", self.release)
             print(f"DNS record  {self.conn['ingest_host']}.  A  {nodebalancer_ipv4(service)}")
         if self.nodebalancer_firewall_id():
             self.verify_nodebalancer_firewall(service)
 
     def check_release_owner(self, resource):
         annotations = resource["metadata"].get("annotations", {})
-        check(annotations.get("meta.helm.sh/release-name") == RELEASE and
+        check(annotations.get("meta.helm.sh/release-name") == self.release and
               annotations.get("meta.helm.sh/release-namespace") == self.conn["namespace"],
               f"{resource['kind']} is not owned by this Helm release")
 
@@ -430,15 +433,16 @@ class Environment:
                   limits["min"] >= keda["minReplicas"] and limits["max"] >= keda["maxReplicas"] and
                   eligible_ids <= {str(node["instance_id"]) for node in pool["nodes"]},
                   "selected LKE pool must have the configured worker type and cover the collector replica range")
-            self.check_secret(self.values["safeScaleDown"]["readerSecret"], {"access_key", "secret_key"})
+            if self.values["safeScaleDown"].get("mode", "journal") == "journal":
+                self.check_secret(self.values["safeScaleDown"]["readerSecret"], {"access_key", "secret_key"})
         else:
             fixed_ids = {str(node["instance_id"]) for pool in pools if not (pool.get("autoscaler") or {}).get("enabled")
                          for node in pool["nodes"]}
             check(eligible_ids <= fixed_ids, "nodeSelector must select workers in a fixed LKE pool")
         for hpa in self.kubejson("hpa")["items"]:
             target = hpa["spec"]["scaleTargetRef"]
-            if (target["kind"], target["name"]) == ("StatefulSet", RELEASE):
-                check(self.integrated and any(owner["kind"] == "ScaledObject" and owner["name"] == RELEASE
+            if (target["kind"], target["name"]) == ("StatefulSet", self.release):
+                check(self.integrated and any(owner["kind"] == "ScaledObject" and owner["name"] == self.release
                                               for owner in hpa["metadata"].get("ownerReferences", [])),
                       "another HPA targets the collector release")
         self.check_secret(self.values["basicSecret"], {"username", "password"})
@@ -482,7 +486,7 @@ class Environment:
               "Certificate hostname, issuer or TLS Secret differs from the release settings")
 
     def prepare_certificate(self, args):
-        service = self.kubejson("svc", RELEASE)
+        service = self.kubejson("svc", self.release)
         self.check_release_owner(service)
         self.check_service_profile(service)
         self.check_dns(service)
@@ -498,10 +502,10 @@ class Environment:
                   "configure a Let's Encrypt production Issuer with DNS-01 solvers")
         run(self.kube + ["rollout", "status", f"deployment/{self.certificate['reloaderDeployment']}", "--timeout=2m"])
         certificate_kind = "certificate.cert-manager.io"
-        certificate = self.find_resource(certificate_kind, RELEASE)
+        certificate = self.find_resource(certificate_kind, self.release)
         if certificate:
             self.check_certificate(certificate)
-        if self.find_resource(self.statefulset_kind, RELEASE):
+        if self.find_resource(self.statefulset_kind, self.release):
             check(certificate, "migrate the existing StatefulSet and TLS Secret before enabling managed TLS")
         else:
             if not certificate:
@@ -510,8 +514,8 @@ class Environment:
             stage = [*args, "--set", "receiverEnabled=false"]
             self.dry_run_chart(stage)
             run(self.helm + ["upgrade", *stage, "--timeout", "10m"])
-        run(self.kube + ["wait", f"{certificate_kind}/{RELEASE}", "--for=condition=Ready", "--timeout=10m"])
-        self.check_certificate(self.kubejson(certificate_kind, RELEASE))
+        run(self.kube + ["wait", f"{certificate_kind}/{self.release}", "--for=condition=Ready", "--timeout=10m"])
+        self.check_certificate(self.kubejson(certificate_kind, self.release))
         self.check_secret(self.values["tlsSecret"], {"tls.crt", "tls.key"})
 
     def dry_run_chart(self, args):
@@ -520,28 +524,35 @@ class Environment:
 
     def deploy(self):
         if self.integrated or self.manual_nodebalancer_firewall():
-            service = self.kubejson("svc", RELEASE)
+            service = self.kubejson("svc", self.release)
             self.check_release_owner(service)
             self.check_service_profile(service)
             if self.manual_nodebalancer_firewall():
                 self.verify_nodebalancer_firewall(service)
             if self.integrated:
                 self.install_autoscaling_addons()
-        args = [RELEASE, str(CHART), *self.chart_options()]
+        args = [self.release, str(CHART), *self.chart_options()]
         managed = self.certificate["enabled"]
         if managed:
             self.prepare_certificate(args)
         receiver = [*args, "--set", "receiverEnabled=true"]
+        if self.ingress_proxy["enabled"] and self.ingress_proxy.get("upstream"):
+            self.ready_ingress_upstream()
         self.dry_run_chart(receiver)
         run(self.helm + ["upgrade", "--install", *receiver, "--wait", "--timeout", "10m"])
         if self.integrated:
-            run(self.kube + ["wait", f"scaledobject.keda.sh/{RELEASE}", "--for=condition=Ready", "--timeout=5m"])
             minimum = self.values["autoscaling"]["keda"]["minReplicas"]
             deadline = time.monotonic() + 300
-            while len(self.ready_endpoints(RELEASE + "-vector")) < minimum:
-                check(time.monotonic() < deadline, "timed out waiting for ready integrated collectors")
+            while True:
+                workload = self.kubejson(self.statefulset_kind, self.release)
+                status = workload.get("status", {})
+                if (status.get("observedGeneration", 0) >= workload["metadata"]["generation"]
+                        and status.get("updatedReadyReplicas", 0) >= minimum
+                        and len(self.ready_endpoints(self.release + "-vector")) >= minimum):
+                    break
+                check(time.monotonic() < deadline, "timed out waiting for upgraded collectors to become ready")
                 time.sleep(5)
-        self.verify(dns=managed)
+        self.verify(dns=managed, wait_for_scaler=self.integrated)
 
     def install_autoscaling_addons(self):
         addons = (
@@ -569,42 +580,69 @@ class Environment:
         return {e.get("targetRef", {}).get("name") for s in endpoints["items"] for e in (s.get("endpoints") or [])
                 if e.get("conditions", {}).get("ready") is True}
 
-    def verify(self, dns=True):
-        pods = {f"{RELEASE}-0", f"{RELEASE}-1"}
-        args = [RELEASE, str(CHART), *self.chart_options(), "--set", "receiverEnabled=true",
+    def ready_ingress_upstream(self):
+        upstream = self.ingress_proxy["upstream"]
+        name = upstream["serviceName"]
+        spec = self.kubejson("svc", name)["spec"]
+        check(spec["type"] == "ClusterIP" and any(item["port"] == upstream["port"] for item in spec["ports"]),
+              "configured NGINX upstream must be a ClusterIP Service listening on the configured port")
+        pods = self.ready_endpoints(name)
+        minimum = self.values["autoscaling"]["keda"]["minReplicas"] if self.integrated else 2
+        check(None not in pods and len(pods) >= minimum, "configured NGINX upstream has too few Ready collector pods")
+        return pods
+
+    def verify(self, dns=True, wait_for_scaler=False):
+        pods = {f"{self.release}-0", f"{self.release}-1"}
+        args = [self.release, str(CHART), *self.chart_options(), "--set", "receiverEnabled=true",
                 "--kube-version", self.target["kubernetes_version"]]
         desired = yaml.safe_load(get(self.helm + ["template", *args, "--show-only", "templates/config.yaml"]))
-        check(self.kubejson("configmap", RELEASE + "-config")["data"] == desired["data"],
+        check(self.kubejson("configmap", self.release + "-config")["data"] == desired["data"],
               "live Vector config differs from this environment's values")
-        sts = self.kubejson(self.statefulset_kind, RELEASE)
+        sts = self.kubejson(self.statefulset_kind, self.release)
         image = yaml.safe_load((CHART / "Chart.yaml").read_text())["annotations"]["vectorImage"]
         check(sts["spec"]["template"]["spec"]["containers"][0]["image"] == image, "Vector image differs")
         if self.integrated:
             keda = self.values["autoscaling"]["keda"]
-            pods = self.ready_endpoints(RELEASE + "-vector")
+            pods = self.ready_endpoints(self.release + "-vector")
             check(keda["minReplicas"] <= len(pods) <= keda["maxReplicas"], "ready collectors outside the KEDA range")
-            scaler = self.kubejson("scaledobjects.keda.sh", RELEASE)
-            check(any(c["type"] == "Ready" and c["status"] == "True" for c in scaler.get("status", {}).get("conditions", [])),
-                  "KEDA ScaledObject is not Ready")
-            monitor = self.kubejson("pvc", RELEASE + "-prometheus")
+            if wait_for_scaler:
+                # KEDA needs Prometheus samples from the upgraded collectors.
+                run(self.kube + ["wait", f"scaledobject.keda.sh/{self.release}", "--for=condition=Ready", "--timeout=5m"])
+            else:
+                scaler = self.kubejson("scaledobjects.keda.sh", self.release)
+                check(any(c["type"] == "Ready" and c["status"] == "True" for c in scaler.get("status", {}).get("conditions", [])),
+                      "KEDA ScaledObject is not Ready")
+            monitor = self.kubejson("pvc", self.release + "-prometheus")
             check(monitor["status"]["phase"] == "Bound" and monitor["spec"]["storageClassName"] == self.values["storageClass"],
                   "Prometheus PVC is not bound to the selected class")
-            check(self.ready_endpoints(RELEASE + "-prometheus"), "Prometheus has no Ready endpoint")
+            check(self.ready_endpoints(self.release + "-prometheus"), "Prometheus has no Ready endpoint")
         else:
             check(sts["spec"]["replicas"] == sts["status"].get("readyReplicas") == 2, "need two ready collectors")
-        proxy = RELEASE + "-ingress"
+        proxy = self.release + "-ingress"
         if self.ingress_proxy["enabled"]:
             deployed = self.kubejson("deployment", proxy)
             check(deployed["spec"]["replicas"] == deployed["status"].get("readyReplicas") == 2,
                   "expected two ready ingress proxy replicas")
-            check(self.ready_endpoints(RELEASE + "-vector") == pods,
-                  "collector endpoints differ from the Vector Service")
+            upstream = self.ingress_proxy.get("upstream")
+            if upstream:
+                upstream_pods = self.ready_ingress_upstream()
+                volumes = deployed["spec"]["template"]["spec"]["volumes"]
+                config_name = next(volume["configMap"]["name"] for volume in volumes if volume["name"] == "config")
+                config = self.kubejson("configmap", config_name)["data"]["nginx.conf"]
+                host = f"{upstream['serviceName']}.{self.conn['namespace']}.svc.cluster.local"
+                check(f"proxy_pass https://{host}:{upstream['port']};" in config,
+                      "live NGINX config differs from the configured upstream")
+                if self.ingress_proxy["routeTraffic"]:
+                    pods = upstream_pods
+            else:
+                check(self.ready_endpoints(self.release + "-vector") == pods,
+                      "collector endpoints differ from the Vector Service")
         if self.ingress_proxy["routeTraffic"]:
-            public = self.ready_endpoints(RELEASE)
+            public = self.ready_endpoints(self.release)
             check(len(public) == 2 and all(name and name.startswith(proxy + "-") for name in public),
                   "expected both ingress proxy endpoints on the LoadBalancer")
         else:
-            check(self.ready_endpoints(RELEASE) == pods, "expected both collector endpoints on the LoadBalancer")
+            check(self.ready_endpoints(self.release) == pods, "expected both collector endpoints on the LoadBalancer")
         nodes, volumes = set(), set()
         for pod in sorted(pods):
             p = self.kubejson("pod", pod)
@@ -616,7 +654,7 @@ class Environment:
             volumes.add(pvc["spec"]["volumeName"])
             print(pod, p["spec"]["nodeName"], claim, pvc["spec"]["volumeName"])
         check(len(nodes) == len(volumes) == len(pods), "collectors require distinct nodes and volumes")
-        service = self.kubejson("svc", RELEASE)
+        service = self.kubejson("svc", self.release)
         self.check_service_profile(service)
         if self.manual_nodebalancer_firewall():
             self.verify_nodebalancer_firewall(service)
@@ -629,7 +667,7 @@ class Environment:
             with socket.create_connection((host, 443), timeout=10) as sock:
                 with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
                     if self.certificate["enabled"]:
-                        self.check_certificate(self.kubejson("certificate.cert-manager.io", RELEASE))
+                        self.check_certificate(self.kubejson("certificate.cert-manager.io", self.release))
                         pem = base64.b64decode(get(self.kube + ["get", "secret", self.values["tlsSecret"],
                                                 "-o", r"jsonpath={.data.tls\.crt}"])).decode()
                         leaf = pem.split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----"

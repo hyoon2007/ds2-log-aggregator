@@ -44,6 +44,7 @@ autoscaling:
       periodSeconds: 180
 safeScaleDown:
   enabled: false
+  mode: journal
   maxCollectors: 6
 resources:
   requests: {cpu: "500m", memory: "512Mi"}

@@ -58,6 +58,25 @@ class TestAutoscalingChart(unittest.TestCase):
         self.assertEqual({t["name"] for t in spec["triggers"]}, {"posts", "compressed-bytes"})
         self.assertTrue(all(t["metadata"]["ignoreNullValues"] == "false" for t in spec["triggers"]))
 
+    def test_checkpoint_mode_uses_the_pvc_and_retries_403_without_an_archive_reader(self):
+        values = safe_values()
+        values["safeScaleDown"].pop("readerSecret")
+        values["safeScaleDown"]["mode"] = "checkpoint"
+        values["autoscaling"]["keda"]["enabled"] = False
+        values["autoscaling"]["enabled"] = False
+        resources = self.resources(values)
+        pod = resources["StatefulSet"]["spec"]["template"]["spec"]
+        drain = next(container for container in pod["containers"] if container["name"] == "drain")
+        self.assertEqual(drain["args"], ["checkpoint"])
+        self.assertEqual(pod["initContainers"][0]["args"], ["initialize-checkpoint"])
+        self.assertFalse(any(volume["name"] == "archive-reader" for volume in pod["volumes"]))
+        pvc_rule = next(rule for rule in resources["Role"]["rules"] if rule["resources"] == ["persistentvolumeclaims"])
+        self.assertEqual(pvc_rule["verbs"], ["get"])
+        self.assertEqual(pvc_rule["resourceNames"], ["data-collector-0", "data-collector-1", "data-collector-2"])
+        vector = yaml.safe_load(resources["ConfigMap"]["data"]["vector.yaml"])
+        self.assertEqual(vector["sinks"]["archive"]["retry_strategy"], {"type": "custom", "status_codes": [403]})
+        self.assertEqual(vector["sinks"]["metrics"]["address"], "0.0.0.0:9598")
+
     def test_invalid_scale_down_profiles_fail_render(self):
         cases = (
             ("requires the collector archive safety hook", lambda v: v.pop("safeScaleDown")),
@@ -97,6 +116,17 @@ class TestAutoscalingChart(unittest.TestCase):
         self.assertEqual(collector["apiVersion"], "apps.kruise.io/v1beta1")
         self.assertEqual(collector["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"], "200Gi")
         self.assertEqual(collector["spec"]["template"]["metadata"]["annotations"]["cluster-autoscaler.kubernetes.io/safe-to-evict"], "false")
+        pod = collector["spec"]["template"]["spec"]
+        init = pod["initContainers"][0]
+        sidecar = next(container for container in pod["containers"] if container["name"] == "drain")
+        self.assertEqual(init["args"], ["initialize-checkpoint"])
+        self.assertEqual(sidecar["args"], ["checkpoint"])
+        self.assertEqual(init["image"], sidecar["image"])
+        self.assertNotIn("archive-reader", {volume["name"] for volume in pod["volumes"]})
+        vector = yaml.safe_load(live[("ConfigMap", "collector-config")]["data"]["vector.yaml"])
+        self.assertEqual(vector["expire_metrics_secs"], -1)
+        self.assertEqual(vector["sinks"]["metrics"]["flush_period_secs"], 0)
+        self.assertEqual(vector["sinks"]["archive"]["retry_strategy"]["status_codes"], [403])
         scaler = live[("ScaledObject", "collector")]["spec"]
         self.assertEqual((scaler["minReplicaCount"], scaler["maxReplicaCount"]), (2, 8))
         for trigger in scaler["triggers"]:

@@ -7,6 +7,7 @@
 {{- fail "safeScaleDown requires an internal ClusterIP and an existing TLS Secret" }}
 {{- end }}
 {{- if .Values.receiverEnabled }}
+{{- $checkpoint := and .Values.safeScaleDown.enabled (eq .Values.safeScaleDown.mode "checkpoint") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,6 +16,10 @@ data:
   vector.yaml: |
     data_dir: /var/lib/vector
     timezone: UTC
+    {{- if $checkpoint }}
+    # Drain verification needs the same counters after idle periods.
+    expire_metrics_secs: -1.0
+    {{- end }}
     secret:
       ds2:
         type: directory
@@ -44,9 +49,12 @@ data:
           password: "SECRET[ds2.password]"
         framing: {method: newline_delimited}
         decoding: {codec: bytes}
-      {{- if .Values.autoscaling.enabled }}
+      {{- if or .Values.autoscaling.enabled $checkpoint }}
       internal:
         type: internal_metrics
+        {{- if $checkpoint }}
+        scrape_interval_secs: 1
+        {{- end }}
       {{- end }}
     {{- if .Values.safeScaleDown.enabled }}
     transforms:
@@ -57,11 +65,14 @@ data:
           .ds2_collector_uid = get_env_var!("DS2_POD_UID")
     {{- end }}
     sinks:
-      {{- if .Values.autoscaling.enabled }}
+      {{- if or .Values.autoscaling.enabled $checkpoint }}
       metrics:
         type: prometheus_exporter
         inputs: [internal]
         address: "0.0.0.0:9598"
+        {{- if $checkpoint }}
+        flush_period_secs: 0
+        {{- end }}
       {{- end }}
       archive:
         type: aws_s3
@@ -92,6 +103,11 @@ data:
         batch:
           max_bytes: {{ .Values.batchBytes | int64 }}
           timeout_secs: {{ .Values.batchSeconds | int }}
+        {{- if $checkpoint }}
+        retry_strategy:
+          type: custom
+          status_codes: [403]
+        {{- end }}
         request:
           concurrency: {{ .Values.concurrency | int }}
           rate_limit_duration_secs: 1

@@ -1,5 +1,6 @@
 """Check that staging, cutover and isolation preserve the Service contract."""
 import copy
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
@@ -64,6 +65,42 @@ class ProxyTemplates(unittest.TestCase):
 
     def test_cutover_requires_the_proxy_to_be_enabled(self):
         self.assertNotEqual(render("--set", "ingressProxy.routeTraffic=true").returncode, 0)
+
+    def test_external_upstream_preserves_the_public_service_and_adopts_only_matching_config(self):
+        default = documents(*PROXY, "--set", "ingressProxy.routeTraffic=true")
+        settings = (*PROXY, "--set", "ingressProxy.routeTraffic=true,ingressProxy.upstream.port=443",
+                    "--set-string", "ingressProxy.upstream.serviceName=archive-collector")
+        docs = documents(*settings)
+        service = ("Service", "aggregator")
+        deployment = ("Deployment", "aggregator-ingress")
+        self.assertEqual(docs[service], default[service])
+        self.assertEqual(docs[("ConfigMap", "aggregator-ingress")], default[("ConfigMap", "aggregator-ingress")])
+        template = docs[deployment]["spec"]["template"]
+        mount = next(volume["configMap"]["name"] for volume in template["spec"]["volumes"] if volume["name"] == "config")
+        config = docs[("ConfigMap", mount)]
+        nginx = config["data"]["nginx.conf"]
+        checksum = sha256(nginx.encode()).hexdigest()
+        self.assertTrue(config["immutable"])
+        self.assertIn("proxy_pass https://archive-collector.default.svc.cluster.local:443;", nginx)
+        self.assertIn("proxy_ssl_verify on;", nginx)
+        self.assertEqual(template["metadata"]["annotations"]["checksum/config"], checksum)
+        adoption = ("--set-string", "ingressProxy.upstream.adoptConfigMap.name=previous-ingress-config," +
+                    f"ingressProxy.upstream.adoptConfigMap.sha256={checksum}")
+        adopted = documents(*settings, *adoption)
+        self.assertEqual(adopted[("ConfigMap", "previous-ingress-config")]["data"], config["data"])
+        self.assertNotIn(("ConfigMap", mount), adopted)
+        changed = documents(*settings, *adoption, "--set", "ingressProxy.upstream.port=8443")
+        self.assertNotIn(("ConfigMap", "previous-ingress-config"), changed)
+        self.assertNotIn(("ConfigMap", mount), changed)
+
+    def test_external_upstream_requires_a_service_name_and_a_valid_port(self):
+        for settings in (
+            ("--set", "ingressProxy.upstream.port=443"),
+            ("--set", "ingressProxy.upstream.serviceName=archive-collector,ingressProxy.upstream.port=0"),
+            ("--set", "ingressProxy.upstream.serviceName=archive.example.invalid,ingressProxy.upstream.port=443"),
+        ):
+            with self.subTest(settings=settings):
+                self.assertNotEqual(render(*PROXY, *settings).returncode, 0)
 
 
 if __name__ == "__main__":

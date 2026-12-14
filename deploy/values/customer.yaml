@@ -17,6 +17,7 @@ s3Secret: ds2-archive-writer
 pvcGiB: 200
 # 160 GiB leaves 40 GiB of the PVC outside the Vector buffer budget.
 bufferBytes: 171798691840
+batchSeconds: 5
 nodeSelector:
   kubernetes.io/arch: amd64
 ingressProxy:
@@ -37,9 +38,9 @@ autoscaling:
       periodSeconds: 180
 safeScaleDown:
   enabled: true
+  mode: checkpoint
   maxCollectors: 8
-  image: ghcr.io/hyoon2007/collector-drain@sha256:c6bcaf6a58dafbd6bdc6b9c1932f617c131da6f9b492980f133089b55b52f831
-  readerSecret: ds2-archive-reader
+  image: ghcr.io/hyoon2007/collector-drain@sha256:f1af015cc5e247b654a37a759d02908d5681f65ba43b93384d45f2e41c08954e
 prometheus:
   image: docker.io/prom/prometheus:v3.5.0
   storageGiB: 20

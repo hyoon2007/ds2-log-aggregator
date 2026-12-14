@@ -12,22 +12,24 @@ HOLD = "ds2.aggregator.io/await-archive"
 
 class Pod:
     def __init__(self, host, namespace, name, uid, workload, auth_dir):
-        self.url = f"{host}/api/v1/namespaces/{namespace}/pods/{name}"
+        base = f"{host}/api/v1/namespaces/{namespace}"
+        self.url = f"{base}/pods/{name}"
+        self.claim_url = f"{base}/persistentvolumeclaims/data-{name}"
         self.uid, self.workload = uid, workload
         credentials = Path(auth_dir)
         self.token = credentials / "token"
         tls = ssl.create_default_context(cafile=str(credentials / "ca.crt"))
         self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls))
 
-    def request(self, method, body=None):
+    def request(self, method, body=None, *, url=None):
         headers = {"Authorization": "Bearer " + self.token.read_text().strip()}
         if body is not None:
             headers["Content-Type"] = "application/json-patch+json"
             body = json.dumps(body).encode()
-        with self.opener.open(Request(self.url, method=method, headers=headers, data=body), timeout=4) as result:
+        with self.opener.open(Request(url or self.url, method=method, headers=headers, data=body), timeout=4) as result:
             return json.load(result)
 
-    def read(self):
+    def read_pod(self):
         pod = self.request("GET")
         metadata = pod["metadata"]
         owners = [owner for owner in metadata.get("ownerReferences", []) if owner.get("controller")]
@@ -35,10 +37,24 @@ class Pod:
                 owners[0]["kind"] != "StatefulSet" or owners[0]["name"] != self.workload or
                 not owners[0]["apiVersion"].startswith("apps.kruise.io/")):
             raise ValueError("unexpected collector identity")
-        return metadata
+        return pod
 
-    def release(self):
-        metadata = self.read()
+    def read(self):
+        return self.read_pod()["metadata"]
+
+    def pvc_uid(self):
+        return self.request("GET", url=self.claim_url)["metadata"]["uid"]
+
+    @staticmethod
+    def vector_generation(pod):
+        vector, = (status for status in pod.get("status", {}).get("containerStatuses", []) if status["name"] == "vector")
+        return vector["containerID"], vector["restartCount"]
+
+    def release(self, *, generation=None):
+        pod = self.read_pod()
+        if generation is not None and self.vector_generation(pod) != generation:
+            raise ValueError("Vector generation changed before releasing drain hold")
+        metadata = pod["metadata"]
         labels = metadata.get("labels", {})
         if metadata.get("deletionTimestamp") or labels.get(STATE) != "PreparingDelete":
             return

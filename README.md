@@ -4,7 +4,9 @@
 
 Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Service에 NodeBalancer IPv4가 할당되면 설치 스크립트가 A 레코드를 안내한다. 고객 DNS 담당자가 A 레코드를 등록하고, cert-manager는 DNS-01 검증에 필요한 TXT와 TLS 인증서의 발급·갱신을 처리한다.
 
-신규 설치의 기본값은 `integrated` 프로파일이다. NodeBalancer가 NGINX 두 대로 TCP 443을 전달한다. NGINX는 내부 `aggregator-vector` Service를 통해 Vector와 안전 축소 사이드카에 연결한다. KEDA는 내부 Prometheus에서 부하를 조회하고 OpenKruise StatefulSet의 복제 수를 조정한다. [공통 설치 값](deploy/values/customer.yaml) · [시험 결과](TEST_RESULTS.md)
+신규 설치의 기본값은 `integrated` 프로파일이다. NodeBalancer가 NGINX 두 대로 TCP 443을 전달한다. NGINX는 내부 `aggregator-vector` Service를 통해 Vector와 안전 축소 사이드카에 연결한다. KEDA는 내부 Prometheus에서 부하를 조회하고 OpenKruise StatefulSet의 복제 수를 조정한다. [공통 설치 값](deploy/values/customer.yaml) · [운영 주의 사항](#운영-주의-사항) · [시험 결과](TEST_RESULTS.md)
+
+같은 네임스페이스의 별도 수집기 Service로 전달할 때는 `customer.local.yaml`에 `ingressProxy.upstream.serviceName`과 `ingressProxy.upstream.port`를 지정한다. 설치 스크립트는 Helm 업그레이드에도 이 값을 사용한다. 일반 통합 설치에서는 두 값을 생략하고 릴리스가 만든 `aggregator-vector` Service를 사용한다.
 
 ## 기본 사양과 산정 근거
 
@@ -12,14 +14,14 @@ Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Se
 | --- | --- |
 | 신규 표준 LKE | Shared CPU 8GB `g6-standard-4` 두 대로 시작한다. 노드당 공유 vCPU 4개와 RAM 8GB다. 워커와 수집기 범위는 각각 2~8대이며 노드마다 수집기 한 대를 배치한다. [Linode 인스턴스 사양](https://www.akamai.com/cloud/pricing/cpu) |
 | 수집기 | Vector와 안전 축소 사이드카의 합산 요청은 파드당 CPU `600m`, 메모리 `640Mi`다. |
-| 수집기 PVC | 대당 `200Gi`. Vector 버퍼 상한은 `160GiB`이고, 약 `40Gi`에 안전 축소 장부와 파일 시스템을 함께 수용한다. |
+| 수집기 PVC | 대당 `200Gi`. Vector 버퍼 상한은 `160GiB`다. 나머지 약 `40Gi`는 파일 시스템 여유 공간과 안전 축소 체크포인트에 사용한다. |
 | Prometheus | 1개, 요청 CPU `500m`과 메모리 `1Gi`, 별도 `20Gi` PVC. 15초 간격으로 수집하며 14일 또는 TSDB 샘플 블록 16GB 한도를 적용한다. |
 | 그 외 구성 | OpenKruise 및 KEDA 컨트롤러와 NGINX 두 대는 같은 워커를 사용한다. Grafana는 별도 설치 또는 고객 Grafana를 사용한다. |
 | 초기 PVC 합계 | `2 × 200Gi + 20Gi = 420Gi`. 축소 후 수집기 PVC를 보존하므로 다시 사용하거나 승인된 절차로 정리할 때까지 볼륨 비용이 이어진다. |
 
 평균 `4,630 hits/s`를 두 수집기에 균등 배분하면 대당 `2,315 hits/s`다. `3,000 hits/s`는 약 30% 여유를 둔 설계 목표다. 이 처리량을 지속할 수 있다는 가정에서 피크 `18,230 hits/s`에는 7대가 필요하며, 피크 중 수집기 한 대가 가용하지 않은 경우 8대가 필요하다. 짧은 피크에는 워커 초기화와 PVC 연결 시간이 영향을 준다. 대당 처리량과 부하 분산은 실제 DS2 배치 형상으로 확인한다.
 
-표본의 압축 해제 후 평균 `2.6 kB/줄`과 `1 hit = 1줄` 가정에서 `3,000 hits/s`는 약 `7.8 MB/s`다. 빈 `160GiB` 버퍼에 해당하는 이론상 적체량은 약 6시간이다. 안전 축소 장부는 파드 생애 동안 고유 로그의 해시를 누적하고, 축소 시 해당 파드가 생성한 저장 객체를 대조한다. 장부 증가율과 축소 검증 시간은 실제로 측정할 때까지 버퍼 6시간을 가용 시간으로 보장할 수 없다. 고유 합성 로그 20만 건의 SQLite 실측치를 대당 `2,315줄/s`에 적용하면 장부만 약 `16GiB/일`이다. 이 가정에서 장부가 버퍼 밖 공간 `40Gi`에 접근하기까지 약 2.5일이며, 파일 시스템과 SQLite WAL까지 더하면 앞당겨질 수 있다. **장기 운영 전 실제 입력으로 장부 증가를 측정하고 장부를 안전하게 제한하는 방안을 검증한다.** [Vector 디스크 버퍼](https://vector.dev/docs/architecture/buffering-model/)
+표본의 압축 해제 후 평균 `2.6 kB/줄`과 `1 hit = 1줄` 가정에서 `3,000 hits/s`는 약 `7.8 MB/s`다. 빈 `160GiB` 버퍼에 해당하는 이론상 적체량은 약 6시간이다. 기본 체크포인트 모드는 축소 시점의 수락·저장 완료 건수와 파드·PVC 식별 정보를 작은 파일에 저장한다. 실제 가용 버퍼 시간은 로그 크기, 파일 시스템 사용량 및 업로드 처리량으로 확인한다. [Vector 디스크 버퍼](https://vector.dev/docs/architecture/buffering-model/)
 
 기존 LKE를 사용하면 해당 워커 풀의 유형과 증설 한도를 운영자가 설정한다. 기존 PVC 확장은 Linode CSI 오프라인 확장 절차를 따른다. [Linode CSI 배포와 볼륨 확장](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
@@ -40,12 +42,12 @@ python -m pip install -r scripts/requirements.txt
 | --- | --- |
 | `terraform.local.json` | Linode 계정 EUUID, 리전, 클러스터 이름과 Kubernetes 버전, 워커 타입과 `worker_autoscaler` 범위, 방화벽·Control Plane ACL 선택, Object Storage 버킷·리전·endpoint와 보관 정책. `existing_cluster_id`는 기존 LKE의 숫자 ID 또는 신규 생성 시 `null`. `existing_bucket`은 기존 버킷을 사용하면 `true`, 새 버킷을 만들면 `false`. |
 | `connection.local.json` | 전용 kubeconfig의 절대 경로, context, namespace, `ingest_host`에 DS2가 접속할 공개 FQDN, Terraform 상태 방식과 필요한 경우 전용 HTTPS backend URL |
-| `customer.local.yaml` | 버킷·HTTPS endpoint·S3 서명 리전, `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `safeScaleDown.readerSecret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
+| `customer.local.yaml` | 버킷·HTTPS endpoint·S3 서명 리전, `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
 | DNS 및 인증서 | 권한 DNS 공급자와 영역, A 레코드를 등록할 담당자, ACME 연락처, 검증 TXT를 생성·삭제할 권한이 있는 DNS API 자격 증명의 Secret 참조 또는 기존 Issuer의 종류와 이름 |
 
 설치용 셸에 고객 계정의 `LINODE_TOKEN`을 주입한다. HTTPS 상태 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 로컬 상태를 쓰면 `state_backend`를 `local`, `state_url`을 `null`로 설정한다. 상태는 `.runtime/customer/terraform.tfstate`에 저장되며 고객이 백업과 접근 권한을 관리한다. 상태 파일과 저장된 plan에는 인증 정보가 포함될 수 있으므로 접근을 제한한다.
 
-Vector용 Basic Secret의 키는 `username`·`password`다. S3 writer와 안전 축소 reader Secret의 키는 각각 `access_key`·`secret_key`다. writer에는 대상 경로의 저장 권한을, reader에는 버킷의 접두사 목록 조회와 대상 객체 읽기 권한을 준다. 비밀 값은 고객의 비밀 저장소와 Kubernetes Secret에 두고 Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
+Vector용 Basic Secret의 키는 `username`·`password`다. S3 writer Secret의 키는 `access_key`·`secret_key`다. writer에는 대상 경로의 저장 권한을 준다. 운영자가 `smoke`와 `reconcile`을 실행할 때는 대상 접두사의 목록 조회와 객체 읽기 권한이 있는 별도 S3 프로파일을 사용한다. 비밀 값은 고객의 비밀 저장소와 Kubernetes Secret에 두고 Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
 
 ## 네트워크 옵션
 
@@ -141,7 +143,7 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-s
 
 ## 3. 운영 발급과 통합 프로파일 설치
 
-`expose`가 준비한 네임스페이스에 Basic, S3 writer 및 S3 reader Secret을 만든다. 기본 Secret 이름은 `ds2-ingest-basic`, `ds2-archive-writer`, `ds2-archive-reader`이며, 입력 이름을 바꿨으면 같은 이름을 사용한다. `kubectl get storageclass`에서 `storageClass`에 지정한 클래스의 PV 회수 정책이 `Retain`인지 확인한다. 고객 DNS에 A 레코드가 반영된 뒤 실행한다. 관리형 TLS를 사용하는 신규 설치에서 `deploy`는 먼저 같은 Helm 릴리스에 Issuer 참조와 `Certificate`를 적용한다. `Certificate`가 `Ready`이고 TLS Secret에 인증서와 키가 준비되면 같은 Service에 NGINX와 내부 수집기를 연결하고 Prometheus를 배포한다. 설치 스크립트는 OpenKruise 1.9.2와 KEDA 2.21.0을 Helm으로 준비한다. 호환되는 기존 설치가 있으면 CRD와 외부 지표 API를 검사해 사용한다. 설치에는 클러스터 범위의 Helm 및 CRD 권한이 필요하다. 대상 Kubernetes 버전은 고객 승인 전 두 도구의 지원 범위와 통합 시험으로 확인한다. 실행 중인 관리형 StatefulSet에서 재실행하면 수집기를 끄는 단계를 건너뛴다.
+`expose`가 준비한 네임스페이스에 Basic과 S3 writer Secret을 만든다. 기본 Secret 이름은 `ds2-ingest-basic`, `ds2-archive-writer`이며, 입력 이름을 바꿨으면 같은 이름을 사용한다. `kubectl get storageclass`에서 `storageClass`에 지정한 클래스의 PV 회수 정책이 `Retain`인지 확인한다. 고객 DNS에 A 레코드가 반영된 뒤 실행한다. 관리형 TLS를 사용하는 신규 설치에서 `deploy`는 먼저 같은 Helm 릴리스에 Issuer 참조와 `Certificate`를 적용한다. `Certificate`가 `Ready`이고 TLS Secret에 인증서와 키가 준비되면 같은 Service에 NGINX와 내부 수집기를 연결하고 Prometheus를 배포한다. 설치 스크립트는 OpenKruise 1.9.2와 KEDA 2.21.0을 Helm으로 준비한다. 호환되는 기존 설치가 있으면 CRD와 외부 지표 API를 검사해 사용한다. 설치에는 클러스터 범위의 Helm 및 CRD 권한이 필요하다. 대상 Kubernetes 버전은 고객 승인 전 두 도구의 지원 범위와 통합 시험으로 확인한다. 실행 중인 관리형 StatefulSet에서 재실행하면 수집기를 끄는 단계를 건너뛴다.
 
 ```sh
 ./scripts/deploy --env customer --profile integrated
@@ -155,13 +157,30 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-s
 ./scripts/reconcile --env customer --run-id baseline-001 --timeout 390
 ```
 
-DS2의 Custom HTTPS 수신점은 `https://<고객 수신 FQDN>/ds2`다. Helm의 `path`를 바꿨으면 변경한 경로를 사용한다. `.runtime/customer/runs/<run-id>/`의 `responses.jsonl`에 요청 응답을, `report.json`에 저장본 대조를 기록한다. 통합 프로파일의 Object Storage 경로는 `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/collector=<pod-uid>/`이며 파티션 시각은 UTC다. `50,000,000`바이트 또는 `300`초가 기본 배치 기준이며, 수집기별로 배치하므로 같은 시간대에 여러 `.log.gz` 객체가 생성될 수 있다.
+`.runtime/customer/runs/<run-id>/responses.jsonl`의 HTTP `200`으로 수집기 수신을 확인하고, 같은 실행의 `report.json`에서 Object Storage 저장본 대조 결과를 확인한다. HTTP `200` 이후에도 Vector는 배치를 모으거나 업로드를 재시도할 수 있다.
+
+DS2의 Custom HTTPS 수신점은 `https://<고객 수신 FQDN>/ds2`다. Helm의 `path`를 바꿨으면 변경한 경로를 사용한다. 통합 프로파일의 Object Storage 경로는 `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/collector=<pod-uid>/`이며 파티션 시각은 UTC다. 고객용 통합형과 고정형은 `5`초(`batchSeconds`) 또는 `50,000,000`바이트(`batchBytes`) 중 먼저 충족되는 조건으로 배치를 전송한다. 수집기별로 배치하므로 같은 시간대에 여러 `.log.gz` 객체가 생길 수 있다.
 
 기존 수동 TLS 설치는 `certificate.enabled: false`와 현재 `tlsSecret`으로 관리한다. 그 설치를 자동 갱신으로 넘길 때는 현재 인증서, Secret 소유권, 새 `Certificate`로의 전환을 별도 변경으로 계획한다.
 
-NGINX는 수집기 연결 오류 `502`·`504`를 `503`으로 응답한다. 수집기가 요청을 보존한 뒤 응답이 끊기고 DS2가 다시 전송하면 중복 저장이 가능하다. 배치당 gzip 8MiB, 압축 해제 32MiB, 로그 50,000건의 사이드카 제한을 DS2 설정에 맞춰 확인한다. [재시도 시험 결과](TEST_RESULTS.md#장애와-재시도)
-
 기존 고정형 설치는 `deploy/values/customer-fixed.yaml`과 `worker_autoscaler: null`로 유지할 수 있다. 새 통합형은 별도 네임스페이스에서 설치한다. 기존 고정형 릴리스의 수신점이나 PVC를 전환할 때는 고정형 버퍼를 비우고 수신 전환을 별도로 계획한다.
+
+## 운영 주의 사항
+
+### 중복이 발생할 수 있는 경우
+
+로그 보관은 장애 복구 과정에서 발생할 수 있는 재시도 중복을 허용한다. 다음 두 구간에서 같은 로그가 다시 저장될 수 있다. [Vector 전달 보장](https://vector.dev/docs/architecture/guarantees/#delivery-guarantees) · [재시도 시험 결과](TEST_RESULTS.md#장애와-재시도)
+
+- **DS2 → 수집기.** 수집기가 요청을 처리한 뒤 DS2가 성공 응답을 받지 못하면 DS2가 같은 요청을 다시 보낼 수 있다. NGINX는 업스트림 `502`·`504`를 `503`으로 반환한다.
+- **Vector → Object Storage.** 저장소가 PUT을 완료했지만 Vector가 성공 응답을 받지 못한 상태에서 Vector가 재시작하면, PVC에서 복구한 로그가 새 객체 키로 다시 올라갈 수 있다. 이 경우 서로 다른 `.log.gz` 파일에 같은 줄이 들어간다.
+
+수집기마다 독립적으로 배치하므로 같은 시간 파티션에 여러 `.log.gz` 파일이 생기는 것은 정상이다. 정확한 건수 집계가 필요한 소비자는 원본에 재전송 후에도 유지되는 이벤트 식별자가 있는지 확인하고, 그 식별자로 중복을 처리한다. 파일 이름이나 시간대만으로 로그 중복 여부를 판정할 수 없다.
+
+### 저장 장애와 축소 보류
+
+- **장기 저장 장애와 PVC 사용량을 감시한다.** 고객 통합 프로파일의 체크포인트 모드는 S3 `403 AccessDenied`를 재시도한다. 버킷·리전·S3 writer 권한을 확인하고, 권한 복구 뒤 장애 시간대의 누락 여부를 대조한다. 버퍼가 차면 입력을 대기시키는 `block` 정책으로 수신 지연이나 실패가 생길 수 있으므로 버퍼 사용량, PVC 여유 공간과 S3 오류를 함께 확인한다. 보존된 PVC에는 스토리지 비용이 계속 발생한다. [Vector S3 재시도 정책](https://vector.dev/docs/reference/configuration/sinks/aws_s3/#retry_strategy) · [Vector 디스크 버퍼](https://vector.dev/docs/architecture/buffering-model/)
+- **축소 보류 원인을 확인한다.** 기본 체크포인트 모드는 수락 건수와 저장 완료 건수를 비교해 삭제를 보류하거나 해제한다. `PreparingDelete`가 지속되면 `ds2_collector_scale_down_blocked`, 사이드카 로그, Vector 버퍼 지표와 해당 파드의 저장 객체를 확인한다. 저장 대조가 끝날 때까지 PVC를 보존한다.
+- **수신 상한을 실제 DS2 배치와 대조한다.** 사이드카의 요청당 상한은 gzip 8MiB, 압축 해제 32MiB, 로그 50,000건이다. 트래픽 전환 전에 실제 DS2 배치가 이 상한을 넘지 않는지 확인한다.
 
 ## 갱신 확인과 문제 해결
 
@@ -224,20 +243,26 @@ KUBECTL_PORT_FORWARD_WEBSOCKETS=true kubectl --context "$DS2_CONTEXT" \
 
 ## 자동확장과 Prometheus 확인
 
-`deploy/values/customer.yaml`에서 수집기 한 대당 초기 목표는 인증된 `5 POST/s` 또는 gzip `3,000,000 bytes/s`다. gzip 목표는 `3,000 hits/s × 1,000 bytes/hit` 가정으로 계산했다. 실제 POST 크기와 압축 비율을 확인해 두 임계값을 조정한다. KEDA는 2분 평균을 사용한다. 누락된 시계열이나 실패한 스크레이프는 빈 결과를 만들고 축소를 보류한다. 축소는 30분 안정화 뒤 한 번에 한 대씩 요청한다. OpenKruise는 해당 수집기를 Ready에서 제외하고, 사이드카가 저장 로그와 장부를 대조한 뒤 제거하도록 제어한다. LKE 워커 자동축소는 수집기 파드가 사라질 때까지 해당 노드를 건너뛴다. [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
+`deploy/values/customer.yaml`에서 수집기 한 대당 초기 목표는 인증된 `5 POST/s` 또는 gzip `3,000,000 bytes/s`다. gzip 목표는 `3,000 hits/s × 1,000 bytes/hit` 가정으로 계산했다. 실제 POST 크기와 압축 비율을 확인해 두 임계값을 조정한다. KEDA는 2분 평균을 사용한다. 누락된 시계열이나 실패한 스크레이프는 빈 결과를 만들고 축소를 보류한다. 축소는 30분 안정화 뒤 한 번에 한 대씩 요청한다. OpenKruise는 해당 수집기를 Ready에서 제외하고, 사이드카가 저장 완료와 버퍼 소진을 확인한 뒤 제거하도록 제어한다. LKE 워커 자동축소는 수집기 파드가 사라질 때까지 해당 노드를 건너뛴다. [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get scaledobject,hpa,pod,pvc
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward --address 127.0.0.1 service/aggregator-prometheus 9090:9090
 ```
 
-[Prometheus 로컬 UI](http://127.0.0.1:9090)에서 `up{job="ds2-collectors"}`, `ds2_collector_draining`, `rate(ds2_intake_compressed_bytes_total[2m])`를 확인한다. Object Storage 조회 장애나 대조 불일치로 축소가 대기 중이면 사이드카 로그와 읽기 권한을 확인한다. 기존 PVC와 장부를 보존한다. 검증 시간이 파드 수명과 아카이브 크기에 따라 늘어나는 점을 반영해, 트래픽 전환 전 인수 시험에서 DS2 응답, 저장 대조, 워커 자동 증설·축소와 장부 크기를 함께 기록한다.
+[Prometheus 로컬 UI](http://127.0.0.1:9090)에서 `up{job="ds2-collectors"}`, `ds2_collector_draining`, `rate(ds2_intake_compressed_bytes_total[2m])`를 확인한다. 저장 오류나 집계 불일치로 축소가 대기 중이면 사이드카 로그와 Prometheus 경보 사유를 확인하고 PVC를 보존한다. 트래픽 전환 전 인수 시험에서는 DS2 응답, 저장 대조, 워커 자동 증설·축소를 함께 기록한다.
+
+### PVC 체크포인트 기반 안전 축소
+
+고객 통합 프로파일은 공개 사이드카 `v0.3.0`과 `safeScaleDown.mode: checkpoint`를 사용한다. 체크포인트는 축소를 시작할 때 수락·저장 완료 건수와 파드·PVC 식별 정보를 저장한다. 기존 `journal` 릴리스에서 전환할 때는 이전 버퍼를 비우고 저장본을 대조한 뒤, 새 PVC로 시작한 새 릴리스에 수신을 넘긴다. 이전 PVC와 장부는 대조와 원복 기간이 끝날 때까지 보존한다.
+
+집계 모드에서는 Vector가 `403`을 재시도한다. 유효 집계가 없거나, 재시작 후 전송 건수가 맞지 않거나, 폐기 지표가 감지되면 삭제를 보류한다. 일부 배치가 저장된 직후 두 컨테이너가 모두 재시작하면 저장이 완료됐더라도 보류가 남을 수 있다. `ds2_collector_scale_down_blocked`와 `DS2CollectorScaleDownBlocked` 경보에서 사유를 확인하고, PVC를 보존한 상태에서 저장본을 대조한다. 사이드카에는 S3 reader Secret이 필요하지 않으며 운영자의 `reconcile`에는 대상 접두사 조회 권한이 계속 필요하다.
 
 ## GitHub 저장소와 GHCR 이미지 게시
 
 공개 승인을 받은 뒤 전달 압축 파일을 푼 디렉터리의 내용을 GitHub 저장소의 루트에 올린다. `.github/workflows/`, `.gitignore`, `infra/.terraform.lock.hcl`도 포함한다. `.env`, kubeconfig, Terraform 상태·plan, 환경별 실제 입력 파일과 원본 로그는 고객 환경에서 관리한다. 프로젝트 코드에 재사용·수정·재배포 권한을 주려면 권리자가 라이선스를 선택해 저장소 루트에 `LICENSE`를 추가한다. [GitHub 저장소 라이선스](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
 
-이미지 게시 작업은 소스 저장소 관리자가 릴리스 버전마다 한 번 수행한다. 같은 버전을 설치하는 고객은 공유받은 이미지 digest를 각자의 Helm 입력에 지정한다. 고객별 도메인, 버킷, 리전은 설치 입력에서 바꾼다. 운영 중 이미지나 수집기 설정을 변경할 때는 기존 PVC의 저장 대조와 롤아웃을 먼저 검증한다. 장부가 검증되지 않은 기존 PVC는 다음 파드가 자동으로 인수하지 않는다.
+이미지 게시 작업은 소스 저장소 관리자가 릴리스 버전마다 한 번 수행한다. 같은 버전을 설치하는 고객은 공유받은 이미지 digest를 각자의 Helm 입력에 지정한다. 고객별 도메인, 버킷, 리전은 설치 입력에서 바꾼다. 운영 중 이미지나 수집기 설정을 변경할 때는 기존 PVC의 저장 대조와 롤아웃을 먼저 검증한다. 다음 파드가 PVC를 인수하려면 이전 파드의 저장 완료가 체크포인트에 기록돼 있어야 한다.
 
 1. 기본 브랜치에 `.github/workflows/publish-collector-drain.yml`이 있는 상태에서 **Actions → Build and publish collector-drain → Run workflow**를 선택한다. `version`에는 `v1.0.0` 형식의 새 버전을 입력한다. 기본값인 `publish=false`는 `linux/amd64` 이미지를 빌드하고 컨테이너 안에서 사이드카 단위 시험을 실행한다. [GitHub Actions 수동 실행](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow)
 2. 이미지 게시 승인을 받으면 `publish=true`로 실행한다. 빌드와 시험에 성공한 이미지를 `ghcr.io/<저장소 소유자>/collector-drain:<version>`에 게시한다. 워크플로는 GitHub가 제공하는 `GITHUB_TOKEN`을 사용한다. 이미 같은 이름의 패키지가 있다면 패키지 설정에서 이 저장소의 Actions에 쓰기 권한을 부여한다. 게시된 이미지의 `ghcr.io/.../collector-drain@sha256:...` 경로는 실행 **Summary**에서 확인한다. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [GitHub 패키지의 Actions 권한](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#ensuring-workflow-access-to-your-package)
@@ -245,10 +270,10 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward --address 127.
 
 ## LKE에서 사이드카 이미지 다운로드
 
-통합 프로파일은 공개 버전 `v0.2.0`의 다음 고정 이미지 주소를 사용한다. 고객이 이미지를 게시하는 워크플로를 실행할 필요 없이 설치 시 LKE 워커에서 받는다. [공통 Helm 값](deploy/values/customer.yaml) · [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
+통합 프로파일은 공개 버전 `v0.3.0`의 다음 고정 이미지 주소를 사용한다. 고객이 이미지를 게시하는 워크플로를 실행할 필요 없이 설치 시 LKE 워커에서 받는다. [공통 Helm 값](deploy/values/customer.yaml) · [공개 GHCR 패키지](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
 ```text
-ghcr.io/hyoon2007/collector-drain@sha256:c6bcaf6a58dafbd6bdc6b9c1932f617c131da6f9b492980f133089b55b52f831
+ghcr.io/hyoon2007/collector-drain@sha256:f1af015cc5e247b654a37a759d02908d5681f65ba43b93384d45f2e41c08954e
 ```
 
 공개 GHCR 이미지의 digest를 자동 안전 축소용 Helm 오버레이의 `safeScaleDown.image`에 지정하면 LKE 워커가 `ghcr.io`에서 인증 없이 내려받는다. 기본 `integrated` 프로파일에 공개 이미지 digest가 들어 있다. 현재 워크플로의 대상이 `linux/amd64`이므로 이 이미지를 쓸 워커의 `kubernetes.io/arch`가 `amd64`인지 확인한다. [GitHub 공개 이미지 다운로드](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes 컨테이너 이미지](https://kubernetes.io/docs/concepts/containers/images/)

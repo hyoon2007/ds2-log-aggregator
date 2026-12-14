@@ -14,6 +14,8 @@ import subprocess
 import unittest
 
 from archive import Journal, digest, initialize
+from aggregate import Drain
+from checkpoint import Store
 from gateway import Gate, TLSReceiver, record_counts
 
 
@@ -101,3 +103,43 @@ class Safety(unittest.TestCase):
         self.assertFalse(gate.drained())
         gate.leave()
         self.assertTrue(gate.drained())
+
+    def test_checkpoint_releases_only_after_matching_replay(self):
+        with TemporaryDirectory() as directory:
+            store = Store(directory, "pod", "volume")
+            store.initialize()
+            drain = Drain(store)
+            initial = dict(received=7, accepted=7, delivered=3, queued=4, buffered=400, discarded=0, errors=0)
+            _, snapshot = drain.observe(store.read(), ("before", 0), initial)
+            self.assertEqual((snapshot.accepted, snapshot.delivered), (7, 3))
+            after = dict(initial, received=0, accepted=0, delivered=0)
+            drain.observe(snapshot, ("after", 1), after)
+            self.assertEqual(drain.observe(snapshot, ("after", 1), dict(after, delivered=4, queued=0, buffered=0))[0], "ready")
+
+    def test_checkpoint_remains_held_after_partial_replay_or_terminal_error(self):
+        with TemporaryDirectory() as directory:
+            store = Store(directory, "pod", "volume")
+            store.initialize()
+            drain = Drain(store)
+            initial = dict(received=7, accepted=7, delivered=3, queued=4, buffered=400, discarded=0, errors=0)
+            _, snapshot = drain.observe(store.read(), ("before", 0), initial)
+            after = dict(initial, received=0, accepted=0, delivered=2, queued=0, buffered=0)
+            self.assertEqual(drain.observe(snapshot, ("after", 1), after)[0], "checkpoint_replay_mismatch")
+            self.assertEqual(drain.observe(snapshot, ("before", 0), dict(initial, discarded=2))[0], "terminal_error")
+            self.assertEqual(drain.observe(snapshot, ("twice-restarted", 2), after)[0], "unexpected_vector_generation")
+
+    def test_checkpoint_rejects_unsafe_volume_adoption_and_corrupt_state(self):
+        with TemporaryDirectory() as directory:
+            volume = Path(directory)
+            store = Store(volume, "pod", "volume")
+            legacy = volume / ".collector-drain"
+            legacy.mkdir()
+            with self.assertRaisesRegex(ValueError, "existing data"):
+                store.initialize()
+            legacy.rmdir()
+            store.initialize()
+            with self.assertRaisesRegex(ValueError, "unverified previous collector"):
+                Store(volume, "replacement", "volume").initialize()
+            store.path.write_text(store.path.read_text().replace('"accepted":0', '"accepted":1'))
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                store.read()

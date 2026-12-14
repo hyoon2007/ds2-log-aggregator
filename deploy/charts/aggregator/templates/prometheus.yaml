@@ -2,6 +2,10 @@
 global:
   scrape_interval: 15s
   scrape_timeout: 5s
+{{- if eq .Values.safeScaleDown.mode "checkpoint" }}
+rule_files:
+  - /etc/prometheus/drain-rules.yml
+{{- end }}
 scrape_configs:
   {{- range $job, $port := dict "ds2-collectors" "drain-metrics" "ds2-vector" "metrics" }}
   - job_name: {{ $job }}
@@ -60,6 +64,18 @@ metadata:
   name: {{ $name }}
 data:
   prometheus.yml: |{{ include "aggregator.prometheusConfig" . | nindent 4 }}
+  {{- if eq .Values.safeScaleDown.mode "checkpoint" }}
+  drain-rules.yml: |
+    groups:
+      - name: collector-scale-down
+        rules:
+          - alert: DS2CollectorScaleDownBlocked
+            expr: ds2_collector_scale_down_blocked{job="ds2-collectors"} == 1
+            for: 5m
+            annotations:
+              summary: 'Collector {{ "{{ $labels.pod }}" }} cannot verify safe deletion'
+              description: 'Check the sidecar and Vector logs. Preserve the collector PVC and the OpenKruise hold.'
+  {{- end }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

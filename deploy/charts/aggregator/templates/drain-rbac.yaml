@@ -17,6 +17,15 @@ rules:
       {{- range $ordinal := until (int .Values.safeScaleDown.maxCollectors) }}
       - {{ printf "%s-%d" $.Release.Name $ordinal | quote }}
       {{- end }}
+  {{- if eq .Values.safeScaleDown.mode "checkpoint" }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+    resourceNames:
+      {{- range $ordinal := until (int .Values.safeScaleDown.maxCollectors) }}
+      - {{ printf "data-%s-%d" $.Release.Name $ordinal | quote }}
+      {{- end }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

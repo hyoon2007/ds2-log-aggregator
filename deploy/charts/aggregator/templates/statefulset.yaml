@@ -1,4 +1,5 @@
 {{- if .Values.receiverEnabled }}
+{{- $checkpoint := eq .Values.safeScaleDown.mode "checkpoint" }}
 {{- if .Values.safeScaleDown.enabled }}
 apiVersion: apps.kruise.io/v1beta1
 {{- else }}
@@ -51,9 +52,9 @@ spec:
       readinessGates:
         - conditionType: KruisePodReady
       initContainers:
-        - name: initialize-drain-journal
+        - name: {{ ternary "initialize-drain-checkpoint" "initialize-drain-journal" $checkpoint }}
           image: {{ .Values.safeScaleDown.image | quote }}
-          args: ["initialize"]
+          args: [{{ ternary "initialize-checkpoint" "initialize" $checkpoint | quote }}]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -64,8 +65,18 @@ spec:
           env:
             - name: DS2_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- if $checkpoint }}
+            - {name: DS2_WORKLOAD, value: {{ .Release.Name | quote }}}
+            - name: DS2_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: DS2_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            {{- end }}
           volumeMounts:
             - {name: data, mountPath: /state}
+            {{- if $checkpoint }}
+            - {name: drain-api, mountPath: /etc/ds2/kube, readOnly: true}
+            {{- end }}
       {{- end }}
       terminationGracePeriodSeconds: 90
       securityContext:
@@ -108,7 +119,7 @@ spec:
             {{- end }}
           readinessProbe:
             tcpSocket: {port: https}
-          {{- else if .Values.autoscaling.enabled }}
+          {{- else if or .Values.autoscaling.enabled $checkpoint }}
           ports:
             - {name: metrics, containerPort: 9598}
           {{- end }}
@@ -135,6 +146,9 @@ spec:
         {{- if .Values.safeScaleDown.enabled }}
         - name: drain
           image: {{ .Values.safeScaleDown.image | quote }}
+          {{- if $checkpoint }}
+          args: ["checkpoint"]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -151,12 +165,14 @@ spec:
           env:
             - {name: DS2_WORKLOAD, value: {{ .Release.Name | quote }}}
             - {name: DS2_PATH, value: {{ .Values.path | quote }}}
+            {{- if not $checkpoint }}
             - {name: DS2_STREAM, value: {{ .Values.stream | quote }}}
             - {name: DS2_S3_BUCKET, value: {{ .Values.bucket | quote }}}
             - {name: DS2_S3_ENDPOINT, value: {{ .Values.endpoint | quote }}}
             - {name: DS2_S3_REGION, value: {{ .Values.signingRegion | quote }}}
             - {name: DS2_S3_ADDRESS_STYLE, value: {{ ternary "path" "virtual" .Values.forcePathStyle | quote }}}
             - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+            {{- end }}
             - name: DS2_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - name: DS2_POD_NAME
@@ -167,7 +183,9 @@ spec:
             - {name: data, mountPath: /state}
             - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
             - {name: basic, mountPath: /etc/ds2/basic, readOnly: true}
+            {{- if not $checkpoint }}
             - {name: archive-reader, mountPath: /etc/ds2/read, readOnly: true}
+            {{- end }}
             - {name: drain-api, mountPath: /etc/ds2/kube, readOnly: true}
         {{- end }}
       volumes:
@@ -178,8 +196,10 @@ spec:
         - name: basic
           secret: {secretName: {{ .Values.basicSecret }}, defaultMode: 0440}
         {{- if .Values.safeScaleDown.enabled }}
+        {{- if not $checkpoint }}
         - name: archive-reader
           secret: {secretName: {{ .Values.safeScaleDown.readerSecret }}, defaultMode: 0440}
+        {{- end }}
         - name: drain-api
           projected:
             defaultMode: 0440

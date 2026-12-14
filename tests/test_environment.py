@@ -71,6 +71,27 @@ class EnvironmentTests(unittest.TestCase):
                     "meta.helm.sh/release-name": "aggregator", "meta.helm.sh/release-namespace": self.conn["namespace"]}},
                 "spec": {"type": "LoadBalancer"}, "status": {"loadBalancer": {"ingress": endpoints}}}
 
+    def test_integrated_deploy_waits_for_the_updated_collectors_before_checking_keda(self):
+        env = self.customer()
+        env.integrated = True
+        env.values["autoscaling"]["keda"]["minReplicas"] = 2
+        service = self.service([{"ip": "203.0.113.10"}])
+        workloads = [
+            {"metadata": {"generation": 2}, "status": {"observedGeneration": 1, "updatedReadyReplicas": 2}},
+            {"metadata": {"generation": 2}, "status": {"observedGeneration": 2, "updatedReadyReplicas": 1}},
+            {"metadata": {"generation": 2}, "status": {"observedGeneration": 2, "updatedReadyReplicas": 2}},
+        ]
+        with patch.object(env, "kubejson", side_effect=[service, *workloads]), \
+             patch.object(env, "check_service_profile"), patch.object(env, "install_autoscaling_addons"), \
+             patch.object(env, "prepare_certificate"), patch.object(env, "dry_run_chart"), \
+             patch.object(env, "ready_endpoints", return_value={"aggregator-0", "aggregator-1"}) as endpoints, \
+             patch.object(env, "verify") as verify, patch.object(commands, "run"), \
+             patch.object(commands.time, "sleep") as sleep:
+            env.deploy()
+        self.assertEqual(sleep.call_count, 2)
+        endpoints.assert_called_once_with("aggregator-vector")
+        verify.assert_called_once_with(dns=True, wait_for_scaler=True)
+
     def test_customer_expose_creates_services_only_and_prints_the_a_record(self):
         env = self.customer()
         output = io.StringIO()
@@ -135,7 +156,7 @@ class EnvironmentTests(unittest.TestCase):
                     secret.assert_not_called()
                 else:
                     env.deploy()
-                    verify.assert_called_once_with(dns=True)
+                    verify.assert_called_once_with(dns=True, wait_for_scaler=False)
                     secret.assert_called_once_with(env.values["tlsSecret"], {"tls.crt", "tls.key"})
             calls = [call.args[0] for call in run.call_args_list]
             self.assertIn("receiverEnabled=false", calls[1])

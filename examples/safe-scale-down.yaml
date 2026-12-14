@@ -6,5 +6,5 @@ nodeSelector:
   kubernetes.io/arch: amd64
 safeScaleDown:
   enabled: true
-  image: ghcr.io/hyoon2007/collector-drain@sha256:c6bcaf6a58dafbd6bdc6b9c1932f617c131da6f9b492980f133089b55b52f831
-  readerSecret: ds2-archive-reader
+  mode: checkpoint
+  image: ghcr.io/hyoon2007/collector-drain@sha256:f1af015cc5e247b654a37a759d02908d5681f65ba43b93384d45f2e41c08954e
