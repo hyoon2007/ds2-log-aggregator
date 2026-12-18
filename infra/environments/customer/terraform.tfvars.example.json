@@ -6,7 +6,7 @@
     "cluster_label": "ds2-collector",
     "pool_label": "ds2-workers",
     "additional_tags": [],
-    "existing_cluster_id": "REPLACE_EXISTING_CLUSTER_ID_OR_NULL",
+    "existing_cluster_id": null,
     "kubernetes_version": "REPLACE_LKE_VERSION",
     "worker_type": "g6-standard-4",
     "worker_autoscaler": {"min": 2, "max": 8},
