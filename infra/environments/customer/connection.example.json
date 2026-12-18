@@ -6,9 +6,6 @@
   "context": "ds2-collector",
   "namespace": "ds2-collector",
   "ingest_host": "logs.example.invalid",
-  "firewall_label": null,
-  "public_icmp_rule": null,
-  "worker_firewall_after_create_id": null,
-  "nodebalancer_firewall_manual": false,
-  "nodebalancer_firewall_manual_id": null
+  "cloud_firewall_id": null,
+  "public_icmp_rule": null
 }

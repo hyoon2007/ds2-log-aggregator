@@ -70,15 +70,13 @@ python -m pip install -r scripts/requirements.txt
 | 항목 | 사용 | 미사용 |
 | --- | --- | --- |
 | Control Plane ACL | Terraform 입력의 `control_plane_acl_enabled`를 `true`로 두고 `api_ipv4_cidrs`에 관리자의 승인된 IPv4 CIDR을 넣는다. 기본값은 `true`다. | 신규 표준 LKE에서 `control_plane_acl_enabled: false`, `api_ipv4_cidrs: []`를 지정한다. 이 경우 LKE의 IP 기반 API 접근 제한이 해제되고 Kubernetes 인증·권한은 계속 적용된다. |
-| Cloud Firewall 연결 | 기존 고객 방화벽 ID를 사용한다. 신규 표준 LKE에서는 연결 설정의 `firewall_label`, `worker_firewall_after_create_id`와 Helm의 `nodeBalancerFirewallId`를 지정한다. 두 ID는 같은 방화벽을 가리켜야 한다. | 연결 설정의 두 방화벽 값을 `null`로 두고, Helm에서 `nodeBalancerFirewallId`를 생략한다. 고객 계정이나 플랫폼의 기본 방화벽 정책이 적용될 수 있다. |
+| Cloud Firewall 연결 | `infra/environments/customer/connection.local.json`의 `cloud_firewall_id`에 승인된 기존 방화벽의 숫자 ID를 입력한다. `.env`에 `LINODE_FIREWALL_TOKEN`을 설정한다. | `cloud_firewall_id`의 기본값 `null`을 사용한다. 설치기의 연결 단계는 생략되며 계정의 기존 방화벽 정책은 계속 적용된다. |
 
-통합 프로파일에서 자동 증설·교체된 워커의 방화벽은 계정 기본 방화벽 또는 고객이 관리하는 LKE Cloud Firewall Controller로 자동 연결한다. `worker_firewall_after_create_id`는 고정형 설치에서 지원한다. 고정형 설치에서는 Terraform apply가 새 워커의 방화벽을 연결하고 배포 전에 연결을 검증한다. 교체된 워커의 연결이 필요할 때는 `./scripts/protect-workers --env customer`를 실행한다. 고객이 워커의 조직 태그를 원하는 경우 Terraform 입력의 `additional_tags`에 지정한다.
+`expose`를 실행하면 Kubernetes가 NodeBalancer를 만들고, 설치기가 Linode API로 방화벽을 연결한 뒤 확인한다. `firewall-sync`는 선택한 LKE 노드 풀의 최초·증설·교체 워커에 같은 방화벽을 연결한다. 워커별 연결을 확인한 뒤 수집기와 NGINX가 해당 워커에서 시작한다. 다른 방화벽이 이미 연결된 리소스는 기존 연결을 보존하고 오류를 표시한다. 계정 기본 방화벽과 방화벽 규칙은 계정 관리자가 관리한다. [Cloud Firewall 연결 API](https://techdocs.akamai.com/linode-api/reference/post-firewall-device)
 
-기존 LKE의 ID를 넘기면 워커 풀과 방화벽, control plane 정책은 고객이 관리한다. `worker_autoscaler`를 `null`로 두고, Terraform 밖에서 선택한 풀의 자동확장을 구성한다. `nodeSelector`는 신규 노드를 포함해 같은 풀에서 유지되는 라벨을 사용한다. NodeBalancer에는 승인된 `nodeBalancerFirewallId`를 사용할 수 있다. [LKE 방화벽](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
+방화벽 연결 전용 토큰은 설치 토큰과 같은 계정에서 발급한다. **Account, LKE, Linodes는 Read Only**, **Firewalls는 Read/Write**를 선택한다. 토큰을 발급한 사용자에게 지정한 방화벽을 연결할 권한(`create_firewall_device`)도 필요하다. 설치 토큰(`LINODE_TOKEN`)에는 연결을 검증할 수 있도록 **Firewalls 및 NodeBalancers Read Only**를 추가한다. 전용 토큰을 교체할 때는 `.env`의 값을 바꾸고 `expose`를 다시 실행한다. [API 토큰 발급](https://techdocs.akamai.com/cloud-computing/docs/manage-personal-access-tokens)
 
-고정형 표준 LKE에서 같은 방화벽을 NodeBalancer에 직접 연결하는 방식도 선택할 수 있다. `connection.local.json`에 `nodebalancer_firewall_manual: true`와 `worker_firewall_after_create_id`, `firewall_label`을 지정하고 Helm의 `nodeBalancerFirewallId`는 생략한다. `expose`에서 IP가 할당되면 해당 IP의 NodeBalancer에 고객 Cloud Firewall을 연결하고 `expose`를 다시 실행해 연결을 검증한다. 이 모드에서 방화벽 미연결 상태는 첫 `expose`의 검증 오류로 표시된다. `deploy` 전에 다시 검증을 통과해야 한다.
-
-통합 프로파일에서 NodeBalancer 방화벽을 별도로 연결할 때는 `nodebalancer_firewall_manual_id`에 승인된 ID를 입력하고 Helm의 `nodeBalancerFirewallId`를 생략한다. `expose`에서 나온 IP의 NodeBalancer에 방화벽을 붙인 뒤 같은 명령으로 연결을 검증한다. 워커 방화벽 자동 연결은 별도로 구성한다.
+기존 LKE에서는 `worker_autoscaler`를 `null`로 두고 선택한 노드 풀의 자동확장을 LKE에서 관리한다. 여러 노드 풀이 있다면 `nodeSelector`에 증설·교체 후에도 유지되는 라벨을 사용해 수집기용 풀 하나를 선택한다. 워커 방화벽이 특정 NodePort만 허용한다면 Helm의 `nodePort`를 같은 값으로 지정한다. [LKE 네트워크와 방화벽](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
 
 DNS-01에는 인바운드 TCP 80이 필요 없다. 승인된 DS2 및 검증 출발지에서 TCP 443으로 수신 주소에 접속할 수 있어야 한다. 클러스터의 cert-manager는 ACME와 DNS 공급자 API에 HTTPS로 접속하고 검증 레코드를 DNS에서 조회할 수 있어야 한다. CAA 정책을 사용하는 영역에서는 `letsencrypt.org` 발급 허용을 확인한다. [Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
 

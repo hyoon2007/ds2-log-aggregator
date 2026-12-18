@@ -1,6 +1,7 @@
 environment: customer
 profile: fixed
 receiverEnabled: true
+firewallSync: {}
 stream: ds2-logs
 path: /ds2
 bucket: example-logs

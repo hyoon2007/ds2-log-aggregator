@@ -532,6 +532,37 @@ class EnvironmentTests(unittest.TestCase):
         with patch.object(commands, "api_all", side_effect=[[nodebalancer], [{"id": 42}]]):
             env.verify_nodebalancer_firewall(service)
 
+    def test_automatic_nodebalancer_firewall_uses_api_after_ip_allocation(self):
+        env = self.customer()
+        env.cloud_firewall_id = 42
+        service = self.service([{"ip": "203.0.113.10"}])
+        nodebalancer = {"id": 123, "ipv4": "203.0.113.10", "region": "test"}
+        with patch.object(commands, "api_all", side_effect=[[nodebalancer], [], [{"id": 42}]]), \
+             patch.object(commands, "api") as api:
+            env.verify_nodebalancer_firewall(service, attach=True)
+        api.assert_called_once_with("networking/firewalls/42/devices", {"type": "nodebalancer", "id": 123},
+                                    method="POST", token_name="LINODE_FIREWALL_TOKEN")
+        with patch.object(commands, "api_all", side_effect=[[nodebalancer], [{"id": 99}]]), \
+             patch.object(commands, "api") as api:
+            with self.assertRaisesRegex(ValueError, "an existing firewall was preserved"):
+                env.verify_nodebalancer_firewall(service, attach=True)
+        api.assert_not_called()
+
+    def test_automatic_firewall_pool_uses_lke_instance_ids_without_pool_labels(self):
+        env = self.customer()
+        env.cloud_firewall_id = 42
+        env.target["worker_type"] = "g6-standard-4"
+        pool = {"id": 93, "type": "g6-standard-4", "nodes": [{"instance_id": 11}, {"instance_id": 12}]}
+        nodes = [{"metadata": {"labels": {"kubernetes.io/arch": "amd64",
+                                         "node.kubernetes.io/instance-type": "g6-standard-4"}},
+                  "spec": {"providerID": f"linode://{i}"}} for i in (11, 12)]
+        env.select_firewall_pool(90, [pool], nodes)
+        self.assertIn("firewallSync.id=42,firewallSync.clusterId=90,firewallSync.poolId=93", env.chart_options())
+        self.assertFalse(any("nodeBalancerFirewallId" in arg for arg in env.chart_options()))
+        pool["nodes"].pop()
+        with self.assertRaisesRegex(ValueError, "must select a single LKE pool"):
+            env.select_firewall_pool(90, [pool], nodes)
+
     def test_foreign_context(self):
         env = commands.Environment("validation")
         with patch.object(env, "init"), patch.object(env, "cluster"), patch.object(commands, "get",

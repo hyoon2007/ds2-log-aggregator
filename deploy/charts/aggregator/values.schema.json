@@ -37,6 +37,16 @@
     "receiverEnabled": {
       "type": "boolean"
     },
+    "firewallSync": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "clusterId": {"type": "integer", "minimum": 1},
+        "poolId": {"type": "integer", "minimum": 1},
+        "account": {"type": "string", "pattern": "^[0-9a-f-]{36}$"}
+      }
+    },
     "prometheus": {
       "type": "object",
       "additionalProperties": false,

@@ -62,6 +62,8 @@ def read(path):
 
 def load_credentials(environment, cmd):
     names = {"LINODE_TOKEN"}
+    if cmd != "account":
+        names.add("LINODE_FIREWALL_TOKEN")
     if environment == "customer" and cmd != "account":
         names.update(STORAGE_ADDRESS)
         if cmd in ("register-secrets", "smoke"):
@@ -99,20 +101,20 @@ def require_settings(names):
     check(not missing, "set " + ", ".join(missing) + " in .env or the terminal environment")
 
 
-def api(path, update=None):
-    require_settings(("LINODE_TOKEN",))
-    headers = {"Authorization": "Bearer " + os.environ["LINODE_TOKEN"]}
+def api(path, update=None, *, method=None, token_name="LINODE_TOKEN"):
+    require_settings((token_name,))
+    headers = {"Authorization": "Bearer " + os.environ[token_name]}
     if update is not None:
         headers["Content-Type"] = "application/json"
     req = Request("https://api.linode.com/v4/" + path,
-                  headers=headers, method="GET" if update is None else "PUT",
+                  headers=headers, method=method or ("GET" if update is None else "PUT"),
                   data=None if update is None else json.dumps(update).encode())
     try:
         with urlopen(req, timeout=20) as response:
             return json.load(response)
     except HTTPError as exc:
         if path == "account" and exc.code == 401:
-            raise ValueError("Linode API HTTP 401: check LINODE_TOKEN and any terminal override") from exc
+            raise ValueError(f"Linode API HTTP 401: check {token_name} and any terminal override") from exc
         raise
 
 
@@ -168,6 +170,17 @@ class Environment:
         self.ingress_proxy = self.values["ingressProxy"] | overrides.get("ingressProxy", {})
         self.values.update(overrides)
         t, c, v = self.target, self.conn, self.values
+        self.cloud_firewall_id = c.get("cloud_firewall_id")
+        self.firewall_pool = None
+        if self.cloud_firewall_id is not None:
+            check(type(self.cloud_firewall_id) is int and self.cloud_firewall_id > 0,
+                  "cloud_firewall_id must be a positive numeric firewall ID or null")
+            check(not any(c.get(key) for key in ("firewall_label", "worker_firewall_after_create_id",
+                                                 "nodebalancer_firewall_manual", "nodebalancer_firewall_manual_id"))
+                  and not t.get("worker_firewall_id") and not v.get("nodeBalancerFirewallId"),
+                  "use only cloud_firewall_id for automatic firewall attachment")
+            check("ds2.aggregator.io/firewall" not in v["nodeSelector"],
+                  "remove the old manual firewall label from nodeSelector before enabling cloud_firewall_id")
         check(t["environment"] == c["environment"] == name, "wrong target environment")
         self.storage_from_env = name == "customer" and any(os.getenv(key) for key in (*STORAGE_ADDRESS, *STORAGE_CREDENTIALS))
         if self.storage_from_env:
@@ -233,6 +246,12 @@ class Environment:
 
     def chart_options(self):
         options = ["-f", str(self.values_file)]
+        if self.cloud_firewall_id and self.firewall_pool:
+            cluster_id, pool_id = self.firewall_pool
+            options += ["--set", (f"firewallSync.id={self.cloud_firewall_id},firewallSync.clusterId={cluster_id},"
+                                  f"firewallSync.poolId={pool_id}"),
+                        "--set-string", f"firewallSync.account={self.target['account_euuid'].lower()}",
+                        "--set-string", r"nodeSelector.node\.kubernetes\.io/instance-type=" + self.target["worker_type"]]
         if self.storage_from_env:
             for key in ("bucket", "endpoint", "signingRegion"):
                 options += ["--set-string", f"{key}={self.values[key]}"]
@@ -254,7 +273,14 @@ class Environment:
                        and (not t["existing_bucket"] or item.get("label") == t["bucket"])}
             check(len(regions) == 1, "could not identify one Object Storage region; check bucket_name, endpoint and existing_bucket")
             t["bucket_region"], = regions
-        if self.conn.get("nodebalancer_firewall_manual_id") is not None:
+        if self.cloud_firewall_id:
+            require_settings(("LINODE_FIREWALL_TOKEN",))
+            check(os.environ["LINODE_FIREWALL_TOKEN"] != os.environ.get("LINODE_TOKEN"),
+                  "use a separate limited LINODE_FIREWALL_TOKEN for automatic firewall attachment")
+            account = api("account", token_name="LINODE_FIREWALL_TOKEN")["euuid"]
+            check(account.lower() == t["account_euuid"].lower(), "firewall token belongs to a different Linode account")
+            self.check_firewall(self.cloud_firewall_id)
+        elif self.conn.get("nodebalancer_firewall_manual_id") is not None:
             firewall_id = self.conn["nodebalancer_firewall_manual_id"]
             check(type(firewall_id) is int and firewall_id > 0 and not self.values.get("nodeBalancerFirewallId")
                   and not self.conn.get("worker_firewall_after_create_id"),
@@ -352,9 +378,12 @@ class Environment:
 
     def stamp(self, path):
         state = str(self.state_path) if self.backend == "local" else self.conn["state_url"]
-        return dict(environment=self.name, target=self.target, state=state,
-                    worker_firewall_after_create_id=self.conn.get("worker_firewall_after_create_id"),
-                    sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        stamp = dict(environment=self.name, target=self.target, state=state,
+                     worker_firewall_after_create_id=self.conn.get("worker_firewall_after_create_id"),
+                     sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        if self.cloud_firewall_id:
+            stamp["cloud_firewall_id"] = self.cloud_firewall_id
+        return stamp
 
     def apply(self, path):
         check(read(path.with_suffix(".receipt.json")) == self.stamp(path),
@@ -507,6 +536,50 @@ class Environment:
             self.worker_protection(cluster_id)
         return cluster_id
 
+    def select_firewall_pool(self, cluster_id, pools, nodes):
+        label = "node.kubernetes.io/instance-type"
+        worker_type = self.target["worker_type"]
+        selector = self.values["nodeSelector"]
+        check(selector.get(label, worker_type) == worker_type, "nodeSelector instance type differs from worker_type")
+        selector = dict(selector, **{label: worker_type})
+        provider_ids = {n["spec"].get("providerID") for n in nodes
+                        if all(n["metadata"]["labels"].get(k) == v for k, v in selector.items())}
+        matching = [p for p in pools if p["type"] == worker_type and provider_ids <= {
+            f"linode://{n['instance_id']}" for n in p["nodes"] if n.get("instance_id")}]
+        check(provider_ids and len(matching) == 1,
+              "nodeSelector must select a single LKE pool for automatic firewall attachment")
+        self.firewall_pool = (int(cluster_id), int(matching[0]["id"]))
+
+    def install_firewall_token(self):
+        namespace = self.conn["namespace"]
+        if not self.find_resource("namespace", namespace):
+            run(self.kube + ["create", "namespace", namespace])
+        name = self.release + "-fw-token"
+        labels = {"app.kubernetes.io/instance": self.release, "app.kubernetes.io/managed-by": "ds2-install"}
+        existing = self.find_resource("secret", name)
+        if existing:
+            check(all(existing["metadata"].get("labels", {}).get(k) == v for k, v in labels.items()),
+                  "firewall token Secret is not owned by this installation")
+        secret = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                  "metadata": {"name": name, "namespace": namespace, "labels": labels},
+                  "data": {"token": base64.b64encode(os.environ["LINODE_FIREWALL_TOKEN"].encode()).decode()}}
+        run(self.kube + ["apply", "--server-side", "--field-manager=ds2-install", "-f", "-"], input=json.dumps(secret))
+
+    def wait_for_worker_firewalls(self):
+        deadline = time.monotonic() + 180
+        count = 0
+        while time.monotonic() < deadline:
+            status = self.find_resource("configmap", self.release + "-fw-status")
+            snapshot = json.loads((status or {}).get("data", {}).get("status.json", "{}"))
+            if (snapshot.get("id") == self.cloud_firewall_id and snapshot.get("pool") == self.firewall_pool[1]
+                    and snapshot.get("expires", 0) > time.time()):
+                count = len(snapshot.get("nodes", {}))
+                if count >= 2:
+                    print(f"Firewall {self.cloud_firewall_id} verified on {count} workers in pool {self.firewall_pool[1]}")
+                    return
+            time.sleep(5)
+        raise ValueError(f"firewall verified on {count} workers; check deployment/{self.release}-fw-sync logs")
+
     def expose(self):
         stage_kubeconfig = self.name != "customer"
         if stage_kubeconfig:
@@ -514,8 +587,11 @@ class Environment:
                   "staged ingress requires the dedicated firewall")
         else:
             check(self.conn.get("ingest_host"), "set ingest_host before exposing the customer Service")
-        self.kubernetes_context(stage_kubeconfig=stage_kubeconfig)
-        self.kubejson("nodes")
+        cluster_id = self.kubernetes_context(stage_kubeconfig=stage_kubeconfig)
+        nodes = self.kubejson("nodes")
+        if self.cloud_firewall_id:
+            self.select_firewall_pool(cluster_id, api_all(f"lke/clusters/{cluster_id}/pools"), nodes["items"])
+            self.install_firewall_token()
         namespace = self.find_resource("namespace", self.conn["namespace"])
         service = self.find_resource("svc", self.release) if namespace else None
         if not service:
@@ -530,9 +606,18 @@ class Environment:
                 run(self.kube + ["wait", f"service/{self.release}", "--timeout=10m",
                                  "--for=jsonpath={.status.loadBalancer.ingress}"])
                 service = self.kubejson("svc", self.release)
-            print(f"DNS record  {self.conn['ingest_host']}.  A  {nodebalancer_ipv4(service)}")
+            ipv4 = nodebalancer_ipv4(service)
+            if not self.cloud_firewall_id:
+                print(f"DNS record  {self.conn['ingest_host']}.  A  {ipv4}")
         if self.nodebalancer_firewall_id():
-            self.verify_nodebalancer_firewall(service)
+            if self.cloud_firewall_id:
+                self.verify_nodebalancer_firewall(service, attach=True)
+                if self.find_resource("deployment", self.release + "-fw-sync"):
+                    self.wait_for_worker_firewalls()
+                if self.name == "customer":
+                    print(f"DNS record  {self.conn['ingest_host']}.  A  {ipv4}")
+            else:
+                self.verify_nodebalancer_firewall(service)
 
     def check_release_owner(self, resource):
         annotations = resource["metadata"].get("annotations", {})
@@ -545,13 +630,13 @@ class Environment:
         check(live == self.profile, "use a new namespace for a different profile; migrate the running receiver separately")
 
     def nodebalancer_firewall_id(self):
-        return (self.conn.get("nodebalancer_firewall_manual_id") or self.conn.get("worker_firewall_after_create_id")
+        return (self.cloud_firewall_id or self.conn.get("nodebalancer_firewall_manual_id") or self.conn.get("worker_firewall_after_create_id")
                 or self.values.get("nodeBalancerFirewallId"))
 
     def manual_nodebalancer_firewall(self):
         return self.conn.get("nodebalancer_firewall_manual") or self.conn.get("nodebalancer_firewall_manual_id")
 
-    def verify_nodebalancer_firewall(self, service):
+    def verify_nodebalancer_firewall(self, service, *, attach=False):
         endpoints = service["status"]["loadBalancer"].get("ingress", [])
         check(endpoints, "NodeBalancer ingress is still pending")
         if self.manual_nodebalancer_firewall():
@@ -565,10 +650,20 @@ class Environment:
         balancer = balancers[0]
         required_tags = set(self.values["nodeBalancerTags"])
         check(required_tags.issubset(balancer.get("tags", [])), "NodeBalancer is missing configured tags")
-        firewalls = {f["id"] for f in api_all(f"nodebalancers/{balancer['id']}/firewalls")}
+        route = f"nodebalancers/{balancer['id']}/firewalls"
+        firewalls = {f["id"] for f in api_all(route)}
+        if attach and not firewalls:
+            check(self.cloud_firewall_id == firewall_id, "automatic NodeBalancer firewall ID is missing")
+            api(f"networking/firewalls/{firewall_id}/devices", {"type": "nodebalancer", "id": balancer["id"]},
+                method="POST", token_name="LINODE_FIREWALL_TOKEN")
+            deadline = time.monotonic() + 30
+            while not firewalls and time.monotonic() < deadline:
+                firewalls = {f["id"] for f in api_all(route)}
+                if not firewalls:
+                    time.sleep(2)
         for endpoint in endpoints:
             print("NodeBalancer endpoint:", endpoint.get("ip") or endpoint["hostname"])
-        check(firewalls == {firewall_id}, "NodeBalancer firewall differs")
+        check(firewalls == {firewall_id}, "NodeBalancer firewall differs; an existing firewall was preserved")
         print(f"NodeBalancer {balancer['id']}: firewall {firewall_id} verified")
 
     def bootstrap(self, require_tls=True):
@@ -582,6 +677,8 @@ class Environment:
         pools = list(api_all(f"lke/clusters/{cluster_id}/pools"))
         # An existing LKE may contain other pools. Restrict the workload to the validated pool(s).
         nodes = self.kubejson("nodes")["items"]
+        if self.cloud_firewall_id:
+            self.select_firewall_pool(cluster_id, pools, nodes)
         matching = [n for n in nodes if all(n["metadata"]["labels"].get(k) == v for k, v in selector.items())]
         ready = [n for n in matching if not n["spec"].get("unschedulable") and
                  not any(t["effect"] in ("NoSchedule", "NoExecute") for t in n["spec"].get("taints", [])) and
@@ -683,7 +780,7 @@ class Environment:
         self.check_release_owner(service)
         self.check_service_profile(service)
         self.check_dns(service)
-        if self.values.get("nodeBalancerFirewallId"):
+        if self.cloud_firewall_id or self.values.get("nodeBalancerFirewallId"):
             self.verify_nodebalancer_firewall(service)
         if not self.certificate.get("acme"):
             ref = self.issuer_ref()
@@ -716,12 +813,14 @@ class Environment:
         run(self.kube + ["apply", "--dry-run=server", "-f", "-"], input=rendered)
 
     def deploy(self):
-        if self.integrated or self.manual_nodebalancer_firewall():
+        if self.integrated or self.manual_nodebalancer_firewall() or self.cloud_firewall_id:
             service = self.kubejson("svc", self.release)
             self.check_release_owner(service)
             self.check_service_profile(service)
-            if self.manual_nodebalancer_firewall():
+            if self.cloud_firewall_id or self.manual_nodebalancer_firewall():
                 self.verify_nodebalancer_firewall(service)
+            if self.cloud_firewall_id:
+                self.install_firewall_token()
             if self.integrated:
                 self.install_autoscaling_addons()
         args = [self.release, str(CHART), *self.chart_options()]
@@ -849,8 +948,10 @@ class Environment:
         check(len(nodes) == len(volumes) == len(pods), "collectors require distinct nodes and volumes")
         service = self.kubejson("svc", self.release)
         self.check_service_profile(service)
-        if self.manual_nodebalancer_firewall():
+        if self.cloud_firewall_id or self.manual_nodebalancer_firewall():
             self.verify_nodebalancer_firewall(service)
+        if self.cloud_firewall_id:
+            self.wait_for_worker_firewalls()
         ingress = service["status"]["loadBalancer"].get("ingress", [])
         check(ingress, "NodeBalancer ingress is pending")
         print("NodeBalancer", ingress)

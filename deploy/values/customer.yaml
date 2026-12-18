@@ -42,4 +42,4 @@ safeScaleDown:
 prometheus:
   image: docker.io/prom/prometheus:v3.5.0
   storageGiB: 20
-# Set nodeBalancerFirewallId to the approved customer Cloud Firewall ID to attach it.
+# Set cloud_firewall_id in connection.local.json to enable automatic attachment.

@@ -44,6 +44,10 @@ spec:
         fsGroup: 101
         seccompProfile: {type: RuntimeDefault}
       nodeSelector: {{ .Values.nodeSelector | toJson }}
+      {{- if .Values.firewallSync.id }}
+      initContainers:
+        {{- include "aggregator.firewallGate" . | nindent 8 }}
+      {{- end }}
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -75,6 +79,10 @@ spec:
             - {name: upstream-ca, mountPath: /etc/ds2/upstream-ca, readOnly: true}
             {{- end }}
       volumes:
+        {{- if .Values.firewallSync.id }}
+        - name: firewall-status
+          configMap: {name: {{ .Release.Name }}-fw-status}
+        {{- end }}
         - name: config
           configMap: {name: {{ include "aggregator.ingressConfigName" . }}}
         - name: tls
