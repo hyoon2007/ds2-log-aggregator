@@ -217,12 +217,14 @@ class Environment:
             c["ingest_host"] = c["ingest_host"].removesuffix(".").lower()
         self.work = ROOT / ".runtime" / name
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        kubeconfig = c.get("kubeconfig")
+        self.kubeconfig_path = ROOT / kubeconfig if kubeconfig else self.work / "kubeconfig"
         self.state_path = self.work / "terraform.tfstate"
         self.tf_root = self.work / "terraform-root" if self.backend == "local" else INFRA
         self.tf = ["terraform", f"-chdir={self.tf_root}"]
-        self.kube = ["kubectl", "--kubeconfig", c["kubeconfig"], "--context", c["context"],
+        self.kube = ["kubectl", "--kubeconfig", str(self.kubeconfig_path), "--context", c["context"],
                      "--namespace", c["namespace"]]
-        self.helm = ["helm", "--kubeconfig", c["kubeconfig"], "--kube-context", c["context"],
+        self.helm = ["helm", "--kubeconfig", str(self.kubeconfig_path), "--kube-context", c["context"],
                      "--namespace", c["namespace"]]
         os.environ["TF_DATA_DIR"] = str(self.work / ("terraform-local" if self.backend == "local" else "terraform"))
         check(os.getenv("TF_WORKSPACE", "default") == "default", "use the default workspace")
@@ -416,12 +418,34 @@ class Environment:
         result = get(self.kube + ["get", kind, name, "--ignore-not-found", "-o", "json"])
         return json.loads(result) if result else None
 
-    def cluster_api_endpoints(self):
+    def applied_cluster_id(self):
         self.init()
         cluster_id = get(self.tf + ["output", "-raw", "cluster_id"]).strip()
         self.cluster(cluster_id)
-        endpoints = {x["endpoint"].rstrip("/") for x in api_all(f"lke/clusters/{cluster_id}/api-endpoints")}
-        return cluster_id, endpoints
+        return cluster_id
+
+    def cluster_api_endpoints(self, cluster_id):
+        return {item["endpoint"].rstrip("/") for item in api_all(f"lke/clusters/{cluster_id}/api-endpoints")}
+
+    def download_kubeconfig(self, cluster_id):
+        deadline = time.monotonic() + 300
+        print("Downloading the LKE kubeconfig; a new cluster can take a few minutes.", file=sys.stderr)
+        while True:
+            try:
+                endpoints = self.cluster_api_endpoints(cluster_id)
+                encoded = api(f"lke/clusters/{cluster_id}/kubeconfig").get("kubeconfig") if endpoints else None
+            except HTTPError as exc:
+                if exc.code in (401, 403):
+                    raise ValueError("kubeconfig download requires an LKE Read/Write token and the cluster administrator role") from exc
+                if exc.code != 404:
+                    raise
+                encoded = None
+            if encoded:
+                config = yaml.safe_load(base64.b64decode(encoded, validate=True))
+                return config, endpoints
+            remaining = deadline - time.monotonic()
+            check(remaining > 0, "the LKE kubeconfig is not ready yet; rerun prepare-kubeconfig once the cluster is ready")
+            time.sleep(min(10, remaining))
 
     def named_kubeconfig(self, config, endpoints):
         default_context = config["current-context"]
@@ -438,13 +462,21 @@ class Environment:
         config["current-context"] = name
         return config
 
-    def prepare_kubeconfig(self, source):
-        _, endpoints = self.cluster_api_endpoints()
-        path = Path(self.conn["kubeconfig"])
+    def prepare_kubeconfig(self, source=None):
+        check(source is not None or self.target.get("existing_cluster_id") is None,
+              "pass --source with the kubeconfig provided by the administrator for the existing LKE cluster")
+        path = self.kubeconfig_path
         check(path.parent.resolve() == self.work.resolve() and not path.is_symlink(),
               "store the downloaded kubeconfig under the environment runtime directory")
-        check(source.resolve() != path.resolve(), "select the original kubeconfig downloaded from Cloud Manager")
-        config = self.named_kubeconfig(yaml.safe_load(source.read_text(encoding="utf-8-sig")), endpoints)
+        if source is not None:
+            check(source.resolve() != path.resolve(), "select the original kubeconfig provided by the cluster administrator")
+        cluster_id = self.applied_cluster_id()
+        if source is None:
+            config, endpoints = self.download_kubeconfig(cluster_id)
+        else:
+            endpoints = self.cluster_api_endpoints(cluster_id)
+            config = yaml.safe_load(source.read_text(encoding="utf-8-sig"))
+        config = self.named_kubeconfig(config, endpoints)
         if path.exists():
             self.named_kubeconfig(yaml.safe_load(path.read_text(encoding="utf-8-sig")), endpoints)
         staged = None
@@ -458,14 +490,16 @@ class Environment:
                 staged.unlink(missing_ok=True)
 
     def kubernetes_context(self, stage_kubeconfig=False):
-        cluster_id, endpoints = self.cluster_api_endpoints()
-        path = Path(self.conn["kubeconfig"])
+        cluster_id = self.applied_cluster_id()
+        path = self.kubeconfig_path
         if stage_kubeconfig and not path.exists():
             check(path.parent.resolve() == self.work, "store the downloaded kubeconfig under the environment runtime directory")
-            payload = base64.b64decode(api(f"lke/clusters/{cluster_id}/kubeconfig")["kubeconfig"], validate=True)
-            config = self.named_kubeconfig(yaml.safe_load(payload), endpoints)
+            config, endpoints = self.download_kubeconfig(cluster_id)
+            config = self.named_kubeconfig(config, endpoints)
             with path.open("x") as out:
                 yaml.safe_dump(config, out)
+        else:
+            endpoints = self.cluster_api_endpoints(cluster_id)
         addr = get(self.kube + ["config", "view", "--minify", "-o",
                                "jsonpath={.clusters[0].cluster.server}"])
         check(addr.rstrip("/") in endpoints, "kubeconfig API server differs from the LKE cluster")
@@ -854,7 +888,7 @@ def main():
     if cmd == "apply":
         parser.add_argument("--plan-file", type=Path, required=True)
     if cmd == "prepare-kubeconfig":
-        parser.add_argument("--source", type=Path, required=True)
+        parser.add_argument("--source", type=Path, help="kubeconfig supplied by the administrator for an existing LKE cluster")
     if cmd == "deploy":
         parser.add_argument("--profile", required=True, choices=["fixed", "integrated"])
     if cmd in ("smoke", "reconcile"):

@@ -55,7 +55,7 @@ python -m pip install -r scripts/requirements.txt
 | 입력 위치 | 고객에게 받을 값 |
 | --- | --- |
 | `terraform.local.json` | Linode 계정 EUUID, LKE 리전, 클러스터 이름과 Kubernetes 버전, 워커 타입과 `worker_autoscaler` 범위, 방화벽·Control Plane ACL 선택, 버킷 보관 정책. `existing_cluster_id`는 기존 LKE의 숫자 ID 또는 신규 생성 시 `null`. `existing_bucket`은 기존 버킷을 사용하면 `true`, 새 버킷을 만들면 `false`. |
-| `connection.local.json` | 전용 kubeconfig의 절대 경로, context, namespace, `ingest_host`에 DS2가 접속할 공개 FQDN, Terraform 상태 방식과 필요한 경우 전용 HTTPS backend URL |
+| `connection.local.json` | kubeconfig 기본 경로 `.runtime/customer/kubeconfig`, context, namespace, `ingest_host`에 DS2가 접속할 공개 FQDN, Terraform 상태 방식과 필요한 경우 전용 HTTPS backend URL |
 | `customer.local.yaml` | `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
 | DNS 및 인증서 | 권한 DNS 공급자와 영역, A 레코드를 등록할 담당자, ACME 연락처, 검증 TXT를 생성·삭제할 권한이 있는 DNS API 자격 증명의 Secret 참조 또는 기존 Issuer의 종류와 이름 |
 
@@ -96,10 +96,11 @@ PLAN_FILE=/absolute/path/to/approved.tfplan
 ./scripts/apply --env customer --plan-file "$PLAN_FILE"
 ```
 
-Terraform을 적용한 뒤 Cloud Manager에서 고객 LKE의 kubeconfig를 내려받는다. 아래 첫 번째 명령은 해당 파일이 대상 LKE의 API 주소를 사용하는지 확인하고, `connection.local.json`에 지정한 경로에 접속 파일을 저장한다. 저장한 파일의 컨텍스트 이름은 같은 JSON에 입력한 `context` 값이 된다.
+Terraform 적용 뒤 새 LKE의 kubeconfig를 받으려면 `./scripts/prepare-kubeconfig`를 실행한다. 설치기가 Linode API로 파일을 내려받으려면 LKE Read/Write 토큰과 해당 클러스터 관리자 역할이 필요하다. 기존 LKE를 사용한다면 관리자가 제공한 파일의 절대 경로를 `./scripts/prepare-kubeconfig --source "/path/to/supplied-kubeconfig.yaml"`에 지정한다. [Akamai kubeconfig API](https://techdocs.akamai.com/linode-api/reference/get-lke-cluster-kubeconfig)
+
+설치기는 파일의 API 주소를 대상 LKE와 대조하고, 설치 폴더의 `.runtime/customer/kubeconfig`에 저장한다. 파일의 접속 이름은 `connection.local.json`의 `context`와 일치한다. kubeconfig 경로를 변경한 경우 상대 경로는 설치 폴더를 기준으로 해석한다.
 
 ```sh
-./scripts/prepare-kubeconfig --source "/path/to/downloaded-kubeconfig.yaml"
 connection_value() {
   python -c 'import json,sys
 with open(sys.argv[1], encoding="utf-8-sig") as f:

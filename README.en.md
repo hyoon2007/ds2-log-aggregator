@@ -55,7 +55,7 @@ The installer resolves the bucket region through Linode and passes the bucket an
 | Input file or service | Required values |
 | --- | --- |
 | `terraform.local.json` | Linode account EUUID, LKE region, cluster name and Kubernetes version, worker type and `worker_autoscaler` bounds, firewall and control plane ACL options, and bucket retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
-| `connection.local.json` | Absolute path to the dedicated kubeconfig, context, namespace, and the public FQDN DS2 will use as `ingest_host`. Specify the Terraform state backend and, when using remote state, its dedicated HTTPS URL. |
+| `connection.local.json` | Default kubeconfig path `.runtime/customer/kubeconfig`, context, namespace, and the public FQDN DS2 will use as `ingest_host`. Specify the Terraform state backend and, when using remote state, its dedicated HTTPS URL. |
 | `customer.local.yaml` | Archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
 | DNS and certificates | Authoritative DNS provider and zone, the administrator who will create the A record, ACME contact details, and either the Secret reference for DNS API credentials that can create and remove challenge TXT records or the kind and name of an existing Issuer. |
 
@@ -98,10 +98,11 @@ PLAN_FILE=/absolute/path/to/approved.tfplan
 ./scripts/apply --env customer --plan-file "$PLAN_FILE"
 ```
 
-After applying the Terraform plan, download the cluster kubeconfig from Cloud Manager. The first command below checks its API address against the selected LKE cluster. It saves a local copy at the path in `connection.local.json` and sets its context name to the configured `context` value.
+After applying the Terraform plan, run `./scripts/prepare-kubeconfig` to download the kubeconfig for a new LKE cluster. The Linode API requires an LKE Read/Write token and the cluster administrator role. For an existing LKE cluster, use the kubeconfig provided by its administrator with `./scripts/prepare-kubeconfig --source "/path/to/supplied-kubeconfig.yaml"`. [Akamai kubeconfig API](https://techdocs.akamai.com/linode-api/reference/get-lke-cluster-kubeconfig)
+
+The installer verifies the cluster API address, saves the file to `.runtime/customer/kubeconfig` by default, and applies the `context` from `connection.local.json`. Relative kubeconfig paths are resolved from the installation folder.
 
 ```sh
-./scripts/prepare-kubeconfig --source "/path/to/downloaded-kubeconfig.yaml"
 connection_value() {
   python -c 'import json,sys
 with open(sys.argv[1], encoding="utf-8-sig") as f:

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import yaml
@@ -65,31 +66,77 @@ class EnvironmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing_cluster_id must be JSON null without quotes"):
             commands.Environment("validation")
 
-    def test_prepare_kubeconfig_uses_configured_name_and_validates_endpoint(self):
+    def downloaded_kubeconfig(self, server):
+        return yaml.safe_dump({
+            "current-context": "downloaded",
+            "contexts": [{"name": "downloaded", "context": {"cluster": "target"}}],
+            "clusters": [{"name": "target", "cluster": {"server": server}}],
+        })
+
+    def test_prepare_kubeconfig_imports_existing_cluster_file_with_read_only_api(self):
         destination = self.root / ".runtime/validation/kubeconfig"
-        self.conn["kubeconfig"] = str(destination)
+        self.conn["kubeconfig"] = ".runtime/validation/kubeconfig"
+        self.target["existing_cluster_id"] = 123
         self.save()
         environment = commands.Environment("validation")
         source = self.root / "downloaded config.yaml"
         server = "https://target.api.example:6443"
-        source.write_text(yaml.safe_dump({
-            "current-context": "downloaded",
-            "contexts": [{"name": "downloaded", "context": {"cluster": "target"}}],
-            "clusters": [{"name": "target", "cluster": {"server": server}}],
-        }))
+        source.write_text(self.downloaded_kubeconfig(server))
         original = source.read_bytes()
-        with patch.object(environment, "cluster_api_endpoints", return_value=("123", {server})):
+        with patch.object(environment, "applied_cluster_id", return_value="123"), \
+             patch.object(environment, "cluster_api_endpoints", return_value={server}), \
+             patch.object(commands, "api") as api:
+            with self.assertRaisesRegex(ValueError, "pass --source"):
+                environment.prepare_kubeconfig()
+            self.assertFalse(destination.exists())
             environment.prepare_kubeconfig(source)
             environment.prepare_kubeconfig(source)
+            api.assert_not_called()
         output = yaml.safe_load(destination.read_bytes())
         self.assertEqual(output["current-context"], "c")
         self.assertEqual(output["contexts"][0]["name"], "c")
         self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(environment.kube[2], str(destination))
+        self.assertEqual(environment.helm[2], str(destination))
         stored = destination.read_bytes()
-        with patch.object(environment, "cluster_api_endpoints", return_value=("123", {"https://other.example"})):
+        with patch.object(environment, "applied_cluster_id", return_value="123"), \
+             patch.object(environment, "cluster_api_endpoints", return_value={"https://other.example"}):
             with self.assertRaisesRegex(ValueError, "does not point to the selected LKE API server"):
                 environment.prepare_kubeconfig(source)
         self.assertEqual(destination.read_bytes(), stored)
+
+    def test_prepare_kubeconfig_downloads_and_retries_for_new_cluster(self):
+        self.conn.pop("kubeconfig")
+        self.save()
+        environment = commands.Environment("validation")
+        server = "https://target.api.example:6443"
+        payload = base64.b64encode(self.downloaded_kubeconfig(server).encode()).decode()
+        not_ready = HTTPError("https://api.linode.com", 404, "Not ready", None, None)
+        with patch.object(environment, "applied_cluster_id", return_value="123"), \
+             patch.object(environment, "cluster_api_endpoints", return_value={server}), \
+             patch.object(commands, "api", side_effect=[not_ready, {"kubeconfig": payload}]) as api, \
+             patch.object(commands.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            environment.prepare_kubeconfig()
+        self.assertEqual([args.args for args in api.call_args_list], [("lke/clusters/123/kubeconfig",)] * 2)
+        sleep.assert_called_once()
+        destination = self.root / ".runtime/validation/kubeconfig"
+        self.assertEqual(yaml.safe_load(destination.read_bytes())["current-context"], "c")
+        if os.name != "nt":
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+
+    def test_prepare_kubeconfig_does_not_retry_on_permission_error(self):
+        self.conn.pop("kubeconfig")
+        self.save()
+        environment = commands.Environment("validation")
+        denied = HTTPError("https://api.linode.com", 403, "Forbidden", None, None)
+        with patch.object(environment, "applied_cluster_id", return_value="123"), \
+             patch.object(environment, "cluster_api_endpoints", return_value={"https://target.api.example:6443"}), \
+             patch.object(commands, "api", side_effect=denied), \
+             patch.object(commands.time, "sleep") as sleep, redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "LKE Read/Write token"):
+                environment.prepare_kubeconfig()
+        sleep.assert_not_called()
+        self.assertFalse(environment.kubeconfig_path.exists())
 
     def customer(self):
         self.directory = self.directory.parent / "customer"

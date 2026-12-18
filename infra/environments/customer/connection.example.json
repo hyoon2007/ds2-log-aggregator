@@ -2,7 +2,7 @@
   "environment": "customer",
   "state_backend": "local",
   "state_url": null,
-  "kubeconfig": "/secure/customer/kubeconfig",
+  "kubeconfig": ".runtime/customer/kubeconfig",
   "context": "ds2-collector",
   "namespace": "ds2-collector",
   "ingest_host": "logs.example.invalid",
