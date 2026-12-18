@@ -27,9 +27,12 @@ For an existing LKE cluster, the operator manages worker types and autoscaling l
 
 ## Installation inputs
 
-Clone the repository or extract the archive and start at its root. On the installation workstation, use Terraform 1.9 or later within the 1.x series, Helm 3, a kubectl version compatible with the target LKE cluster, and Python 3.10 or later. DNS and certificate checks use `dig` and `openssl`. The workstation and cluster need access to the Terraform provider and container images, respectively. Keep the `customer` environment identifier and choose the cluster, bucket, and namespace names for your environment.
+Clone the repository or extract the archive and start at its root. Use Terraform 1.9 or later within the 1.x series, Helm 3, and Python 3.10 or later. Use kubectl `v1.36.x` for LKE 1.36 and `v1.37.x` for LKE 1.37. DNS and certificate checks use `dig` and `openssl`. The workstation needs access to the Terraform provider and the cluster needs access to container images. Keep `customer` so the installer can locate its configuration files. Set the actual cluster, bucket, and namespace names in those files.
 
 ```sh
+umask 077
+[ -e .env ] || cp .env.example .env
+chmod 600 .env
 cp infra/environments/customer/terraform.tfvars.example.json infra/environments/customer/terraform.local.json
 cp infra/environments/customer/connection.example.json infra/environments/customer/connection.local.json
 cp deploy/values/customer.yaml deploy/values/customer.local.yaml
@@ -38,6 +41,8 @@ python3 -m venv .venv
 python -m pip install -r scripts/requirements.txt
 ```
 
+Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `target.account_euuid` in `terraform.local.json`. For deployment, fill in `DS2_USERNAME`, `DS2_PASSWORD`, `S3_WRITE_ACCESS_KEY_ID`, and `S3_WRITE_SECRET_ACCESS_KEY`. For archive verification, use a separate read-only `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair or an existing `AWS_PROFILE`. The installer reads `.env`. Variables already set in the terminal take precedence. Restrict access to the file and keep it out of Git and release archives.
+
 | Input file or service | Required values |
 | --- | --- |
 | `terraform.local.json` | Linode account EUUID, region, cluster name and Kubernetes version, worker type and `worker_autoscaler` bounds, firewall and control plane ACL options, and the Object Storage bucket, region, endpoint, and retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
@@ -45,7 +50,7 @@ python -m pip install -r scripts/requirements.txt
 | `customer.local.yaml` | Bucket, HTTPS endpoint, S3 signing region, archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
 | DNS and certificates | Authoritative DNS provider and zone, the administrator who will create the A record, ACME contact details, and either the Secret reference for DNS API credentials that can create and remove challenge TXT records or the kind and name of an existing Issuer. |
 
-Provide the customer account's `LINODE_TOKEN` in the installation shell. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. Choose a backend that supports locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`, and provide its credentials through your operating environment. For local state, set `state_backend` to `local` and `state_url` to `null`. The customer manages access and backups for `.runtime/customer/terraform.tfstate`. Restrict access to state files and saved plans because they can contain credentials.
+Set the Terraform state location in `connection.local.json`. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. The backend must support locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`. Provide its credentials through your operating environment. To store Terraform state on the workstation, set `state_backend` to `local` and `state_url` to `null`. Restrict access to `.runtime/customer/terraform.tfstate` and saved plans. Back up the state file.
 
 Create a Basic authentication Secret with keys `username` and `password`, plus an S3 writer Secret with keys `access_key` and `secret_key`. Grant the writer upload access to the target prefix. Use a separate S3 profile with list and read access to that prefix for the operator's `smoke` and `reconcile` commands. Keep the credential values in the customer's secret store and Kubernetes Secrets, and use the Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
 
@@ -148,11 +153,12 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-s
 Create the Basic authentication and S3 writer Secrets in the namespace prepared by `expose`. The default names are `ds2-ingest-basic` and `ds2-archive-writer`. If you changed them in your inputs, use the selected names. Run `kubectl get storageclass` to check that the class named in `storageClass` uses the `Retain` PV reclaim policy. Run the commands below after the customer's A record has propagated. On a new managed-TLS installation, `deploy` configures the Issuer reference and `Certificate` in the same Helm release. Once the `Certificate` is `Ready` and the TLS Secret holds the certificate and key, it deploys NGINX, the internal collectors, and Prometheus behind the same endpoint. The installer installs OpenKruise 1.9.2 and KEDA 2.21.0 via Helm, or uses compatible existing installations after checking CRDs and the external metrics API. Helm and CRD operations require cluster-wide privileges. Confirm the Kubernetes version against both tools' support and integration checks before customer approval. On a rerun against a running managed StatefulSet, it skips the stage that would disable the collectors.
 
 ```sh
+./scripts/register-secrets --env customer
 ./scripts/deploy --env customer --profile integrated
 ./scripts/verify --env customer
 ```
 
-`verify` checks public DNS and confirms that the server presents the certificate stored in the TLS Secret. For `smoke`, supply the test Basic authentication credentials `DS2_USERNAME` and `DS2_PASSWORD` and set `AWS_PROFILE` to a customer S3 read profile that the Python SDK can use. The profile needs to list and download objects under the target prefix. Use a new `run-id` for each test. Pass the existing `run-id` to `reconcile` to compare the same input again.
+`register-secrets` uses `.env` to create missing Secrets and checks the required fields in existing Secrets. `verify` checks public DNS and confirms that the server presents the certificate stored in the TLS Secret. `smoke` sends test records using the DS2 credentials and lists and downloads matching objects using the read-only credentials. Use a new `run-id` for each test. Pass the existing `run-id` to `reconcile` to compare the same input again.
 
 ```sh
 ./scripts/smoke --env customer --run-id baseline-001

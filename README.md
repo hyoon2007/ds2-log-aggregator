@@ -27,9 +27,12 @@ Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Se
 
 ## 설치 입력
 
-공개 저장소를 복제하거나 배포 압축 파일을 풀고 저장소 루트에서 시작한다. 설치용 PC에 Terraform 1.9 이상(2.0 미만), Helm 3, 대상 LKE 버전과 호환되는 kubectl, Python 3.10 이상을 준비한다. DNS와 인증서 점검에는 `dig`, `openssl`을 사용한다. Terraform provider와 컨테이너 이미지를 가져올 수 있는 네트워크가 필요하다. 환경 식별자 `customer`를 유지하고 클러스터·버킷·네임스페이스의 이름은 고객이 선택한다.
+공개 저장소를 복제하거나 배포 압축 파일을 풀고 프로젝트 폴더에서 시작한다. 설치용 PC에 Terraform 1.9 이상(2.0 미만), Helm 3, Python 3.10 이상을 준비한다. LKE 1.36에는 kubectl `v1.36.x`, LKE 1.37에는 `v1.37.x`를 사용한다. DNS와 인증서 점검에는 `dig`, `openssl`을 사용한다. Terraform provider와 컨테이너 이미지를 가져올 수 있는 네트워크가 필요하다. `customer`는 배포본에서 설정 파일을 찾는 데 사용하는 값이다. 클러스터, 버킷, 네임스페이스의 실제 이름은 각 설정 항목에 입력한다.
 
 ```sh
+umask 077
+[ -e .env ] || cp .env.example .env
+chmod 600 .env
 cp infra/environments/customer/terraform.tfvars.example.json infra/environments/customer/terraform.local.json
 cp infra/environments/customer/connection.example.json infra/environments/customer/connection.local.json
 cp deploy/values/customer.yaml deploy/values/customer.local.yaml
@@ -38,6 +41,8 @@ python3 -m venv .venv
 python -m pip install -r scripts/requirements.txt
 ```
 
+`.env`의 `LINODE_TOKEN`에 설치할 계정의 API 토큰을 입력한다. `./scripts/account`를 실행해 나온 UUID를 `terraform.local.json`의 `target.account_euuid`에 넣는다. 수집기 설치에는 `DS2_USERNAME`, `DS2_PASSWORD`, `S3_WRITE_ACCESS_KEY_ID`, `S3_WRITE_SECRET_ACCESS_KEY`가 필요하다. 저장을 검증할 때는 같은 버킷에 읽기 권한이 있는 `AWS_ACCESS_KEY_ID`와 `AWS_SECRET_ACCESS_KEY`, 또는 기존 `AWS_PROFILE`을 사용한다. 설치기가 `.env`를 읽으며, 터미널에 이미 설정된 값이 있으면 그 값을 우선한다. 실제 `.env`는 설치 담당자만 접근할 수 있게 하고 Git이나 배포 압축 파일에 넣지 않는다.
+
 | 입력 위치 | 고객에게 받을 값 |
 | --- | --- |
 | `terraform.local.json` | Linode 계정 EUUID, 리전, 클러스터 이름과 Kubernetes 버전, 워커 타입과 `worker_autoscaler` 범위, 방화벽·Control Plane ACL 선택, Object Storage 버킷·리전·endpoint와 보관 정책. `existing_cluster_id`는 기존 LKE의 숫자 ID 또는 신규 생성 시 `null`. `existing_bucket`은 기존 버킷을 사용하면 `true`, 새 버킷을 만들면 `false`. |
@@ -45,7 +50,7 @@ python -m pip install -r scripts/requirements.txt
 | `customer.local.yaml` | 버킷·HTTPS endpoint·S3 서명 리전, `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
 | DNS 및 인증서 | 권한 DNS 공급자와 영역, A 레코드를 등록할 담당자, ACME 연락처, 검증 TXT를 생성·삭제할 권한이 있는 DNS API 자격 증명의 Secret 참조 또는 기존 Issuer의 종류와 이름 |
 
-설치용 셸에 고객 계정의 `LINODE_TOKEN`을 주입한다. HTTPS 상태 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 로컬 상태를 쓰면 `state_backend`를 `local`, `state_url`을 `null`로 설정한다. 상태는 `.runtime/customer/terraform.tfstate`에 저장되며 고객이 백업과 접근 권한을 관리한다. 상태 파일과 저장된 plan에는 인증 정보가 포함될 수 있으므로 접근을 제한한다.
+`connection.local.json`에서 Terraform 상태를 저장할 위치를 설정한다. HTTPS 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 설치 PC에 저장할 경우 `state_backend`를 `local`, `state_url`을 `null`로 설정한다. 상태 파일 `.runtime/customer/terraform.tfstate`와 저장된 plan은 설치 담당자만 접근하도록 제한하고 상태 파일을 백업한다.
 
 Vector용 Basic Secret의 키는 `username`·`password`다. S3 writer Secret의 키는 `access_key`·`secret_key`다. writer에는 대상 경로의 저장 권한을 준다. 운영자가 `smoke`와 `reconcile`을 실행할 때는 대상 접두사의 목록 조회와 객체 읽기 권한이 있는 별도 S3 프로파일을 사용한다. 비밀 값은 고객의 비밀 저장소와 Kubernetes Secret에 두고 Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
 
@@ -146,11 +151,12 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-s
 `expose`가 준비한 네임스페이스에 Basic과 S3 writer Secret을 만든다. 기본 Secret 이름은 `ds2-ingest-basic`, `ds2-archive-writer`이며, 입력 이름을 바꿨으면 같은 이름을 사용한다. `kubectl get storageclass`에서 `storageClass`에 지정한 클래스의 PV 회수 정책이 `Retain`인지 확인한다. 고객 DNS에 A 레코드가 반영된 뒤 실행한다. 관리형 TLS를 사용하는 신규 설치에서 `deploy`는 먼저 같은 Helm 릴리스에 Issuer 참조와 `Certificate`를 적용한다. `Certificate`가 `Ready`이고 TLS Secret에 인증서와 키가 준비되면 같은 Service에 NGINX와 내부 수집기를 연결하고 Prometheus를 배포한다. 설치 스크립트는 OpenKruise 1.9.2와 KEDA 2.21.0을 Helm으로 준비한다. 호환되는 기존 설치가 있으면 CRD와 외부 지표 API를 검사해 사용한다. 설치에는 클러스터 범위의 Helm 및 CRD 권한이 필요하다. 대상 Kubernetes 버전은 고객 승인 전 두 도구의 지원 범위와 통합 시험으로 확인한다. 실행 중인 관리형 StatefulSet에서 재실행하면 수집기를 끄는 단계를 건너뛴다.
 
 ```sh
+./scripts/register-secrets --env customer
 ./scripts/deploy --env customer --profile integrated
 ./scripts/verify --env customer
 ```
 
-`verify`는 공개 DNS와 실제 서버 인증서가 TLS Secret과 일치하는지 검증한다. `smoke`에는 시험용 Basic 자격 증명 `DS2_USERNAME`, `DS2_PASSWORD`와 Python SDK가 읽을 수 있는 고객 S3 읽기 프로파일 `AWS_PROFILE`을 주입한다. 읽기 권한은 대상 접두사의 객체 목록과 다운로드에 사용한다. 시험마다 새 `run-id`를 쓰고, 같은 입력을 다시 대조할 때는 기존 `run-id`로 `reconcile`을 실행한다.
+`register-secrets`는 `.env`의 값으로 배포에 필요한 Secret을 만들고, 이미 있는 Secret은 필요한 항목만 확인한다. `verify`는 공개 DNS와 실제 서버 인증서가 TLS Secret과 일치하는지 검증한다. `smoke`는 `.env`의 DS2 인증 정보로 테스트 로그를 보내고, 읽기 권한으로 대상 객체를 조회하고 다운로드한다. 테스트마다 새 `run-id`를 쓰고, 같은 입력을 다시 대조할 때는 기존 `run-id`로 `reconcile`을 실행한다.
 
 ```sh
 ./scripts/smoke --env customer --run-id baseline-001

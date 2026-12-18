@@ -1,7 +1,8 @@
 """Environment checks run before provider or Kubernetes mutations."""
 import importlib.machinery
 import importlib.util
-from contextlib import redirect_stdout
+import base64
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -70,6 +71,98 @@ class EnvironmentTests(unittest.TestCase):
         return {"kind": "Service", "metadata": {"annotations": {
                     "meta.helm.sh/release-name": "aggregator", "meta.helm.sh/release-namespace": self.conn["namespace"]}},
                 "spec": {"type": "LoadBalancer"}, "status": {"loadBalancer": {"ingress": endpoints}}}
+
+    def test_only_the_customer_package_defaults_to_customer(self):
+        customer = self.directory.parent / "customer"
+        customer.mkdir()
+        (customer / "connection.example.json").touch()
+
+        with patch.object(commands.os, "umask"), patch.object(commands, "Environment") as environment, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            for args in (["preflight"], ["preflight", "--env", "customer"],
+                         ["aggregator", "preflight"], ["aggregator", "preflight", "--env", "customer"]):
+                with patch.object(sys, "argv", args):
+                    self.assertEqual(commands.main(), 0)
+                environment.assert_called_once_with("customer")
+                environment.reset_mock()
+            with patch.object(sys, "argv", ["preflight", "--env", "unknown"]):
+                with self.assertRaises(SystemExit) as invalid:
+                    commands.main()
+                self.assertEqual(invalid.exception.code, 2)
+
+            (self.directory / "connection.example.json").touch()
+            with patch.object(sys, "argv", ["preflight"]):
+                with self.assertRaises(SystemExit) as missing:
+                    commands.main()
+                self.assertEqual(missing.exception.code, 2)
+            environment.assert_not_called()
+            with patch.object(sys, "argv", ["preflight", "--env", "customer"]):
+                self.assertEqual(commands.main(), 0)
+            environment.assert_called_once_with("customer")
+
+    def test_account_reads_dotenv_before_install_configuration_exists(self):
+        customer = self.directory.parent / "customer"
+        customer.mkdir()
+        (customer / "connection.example.json").touch()
+        (self.root / ".env").write_bytes(b"\xef\xbb\xbf# example\r\nLINODE_TOKEN='test-token'\r\n")
+        output = io.StringIO()
+        account = {"euuid": "32d97437-1130-48f5-8abc-8c23da5be666"}
+        with patch.object(commands.os, "umask"), patch.object(sys, "argv", ["aggregator", "account"]), \
+             patch.object(commands, "urlopen") as request, redirect_stdout(output):
+            request.return_value.__enter__.return_value = io.StringIO(json.dumps(account))
+            self.assertEqual(commands.main(), 0)
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(output.getvalue().strip(), account["euuid"])
+
+    def test_dotenv_keeps_password_literal_and_prefers_terminal_value(self):
+        password = r"pass # with $(literal) and a \ backslash"
+        (self.root / ".env").write_text(f'LINODE_TOKEN=file-token\nDS2_PASSWORD="{password}"\n'
+                                        'S3_WRITE_SECRET_ACCESS_KEY=writer\nAWS_PROFILE=reader\n'
+                                        'TF_CLI_ARGS=unapproved\n', encoding="utf-8")
+        os.environ["LINODE_TOKEN"] = "terminal-token"
+        commands.load_credentials("customer", "smoke")
+        self.assertEqual(os.environ, {"LINODE_TOKEN": "terminal-token", "DS2_PASSWORD": password,
+                                      "AWS_PROFILE": "reader"})
+
+    def test_register_secrets_validates_all_new_values_and_preserves_existing_secret(self):
+        env = self.customer()
+        basic = env.values["basicSecret"]
+        writer = env.values["s3Secret"]
+        os.environ["S3_WRITE_ACCESS_KEY_ID"] = "write-key"
+        with patch.object(env, "kubernetes_context") as context, patch.object(env, "kubejson"), \
+             patch.object(env, "check_secret") as check_secret, patch.object(commands, "get") as get, \
+             patch.object(commands, "run") as run, redirect_stdout(io.StringIO()):
+            get.side_effect = [f"secret/{basic}", ""]
+            with self.assertRaisesRegex(ValueError, "S3_WRITE_SECRET_ACCESS_KEY"):
+                env.register_secrets()
+            run.assert_not_called()
+            context.assert_called_once()
+            check_secret.assert_called_once_with(basic, {"username", "password"})
+            get.side_effect = [f"secret/{basic}", ""]
+            os.environ["S3_WRITE_SECRET_ACCESS_KEY"] = "test-write-secret"
+            env.register_secrets()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], env.kube + ["create", "-f", "-"])
+        manifest = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(manifest["metadata"], {"name": writer, "namespace": env.conn["namespace"]})
+        self.assertEqual({k: base64.b64decode(v).decode() for k, v in manifest["data"].items()},
+                         {"access_key": "write-key", "secret_key": "test-write-secret"})
+
+    def test_local_backend_points_at_source_module_without_a_symlink(self):
+        self.conn.update(state_backend="local", state_url=None)
+        self.save()
+        infra = self.root / "infra"
+        (infra / "main.tf").write_text('module "aggregator" {\n  source = "./modules/linode-aggregator"\n}\n')
+        (infra / ".terraform.lock.hcl").touch()
+        (infra / "modules/linode-aggregator").mkdir(parents=True)
+        env = commands.Environment("validation")
+        with patch.object(commands, "run") as run:
+            env.init()
+        override = (env.tf_root / "backend_override.tf").read_text()
+        self.assertIn('source = "../../../infra/modules/linode-aggregator"', override)
+        self.assertFalse((env.tf_root / "modules").exists())
+        self.assertIn(f"-backend-config=path={env.state_path}", run.call_args.args[0])
 
     def test_integrated_deploy_waits_for_the_updated_collectors_before_checking_keda(self):
         env = self.customer()

@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import socket
 import ssl
@@ -18,6 +17,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import urlsplit, quote
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
 
@@ -31,6 +31,13 @@ DEFAULT_RELEASE = "aggregator"
 PROFILE_ANNOTATION = "ds2.aggregator.io/profile"
 FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-id"
 LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
+COMMANDS = (
+    "account", "apply", "bootstrap", "deploy", "expose", "lookup", "plan", "preflight",
+    "protect-workers", "reconcile", "register-secrets", "smoke", "verify",
+)
+BASIC_CREDENTIALS = {"username": "DS2_USERNAME", "password": "DS2_PASSWORD"}
+WRITER_CREDENTIALS = {"access_key": "S3_WRITE_ACCESS_KEY_ID", "secret_key": "S3_WRITE_SECRET_ACCESS_KEY"}
+READER_CREDENTIALS = {"access_key": "AWS_ACCESS_KEY_ID", "secret_key": "AWS_SECRET_ACCESS_KEY"}
 
 
 def check(condition, msg):
@@ -39,7 +46,7 @@ def check(condition, msg):
 
 
 def run(argv, **kwargs):
-    return subprocess.run(argv, text=True, check=True, **kwargs)
+    return subprocess.run(argv, encoding="utf-8", check=True, **kwargs)
 
 
 def get(argv):
@@ -47,18 +54,61 @@ def get(argv):
 
 
 def read(path):
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def load_credentials(environment, cmd):
+    names = {"LINODE_TOKEN"}
+    if environment == "customer":
+        if cmd in ("register-secrets", "smoke"):
+            names.update(BASIC_CREDENTIALS.values())
+        if cmd == "register-secrets":
+            names.update(WRITER_CREDENTIALS.values())
+        if cmd in ("register-secrets", "smoke", "reconcile", "lookup"):
+            names.update(READER_CREDENTIALS.values())
+            names.add("AWS_PROFILE")
+    path = ROOT / ".env"
+    if not path.is_file():
+        return
+    values = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        name, sep, raw = line.lstrip().removeprefix("export ").partition("=")
+        name = name.strip()
+        if not sep or name not in names or name in os.environ:
+            continue
+        check(name not in values, f"duplicate {name} in .env (line {number})")
+        raw = raw.strip()
+        if raw.startswith(("'", '"')):
+            quoted = re.fullmatch(r"(['\"])(.*?)\1(?:\s+#.*)?", raw)
+            check(quoted, f"invalid quotes for {name} in .env (line {number})")
+            raw = quoted[2]
+        else:
+            raw = "" if raw.startswith("#") else re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
+        check("\0" not in raw, f"invalid value for {name} in .env (line {number})")
+        values[name] = raw
+    os.environ.update((name, value) for name, value in values.items() if value)
+
+
+def require_credentials(names):
+    missing = [name for name in names if not os.getenv(name)]
+    check(not missing, "set " + ", ".join(missing) + " in .env or the terminal environment")
 
 
 def api(path, update=None):
+    require_credentials(("LINODE_TOKEN",))
     headers = {"Authorization": "Bearer " + os.environ["LINODE_TOKEN"]}
     if update is not None:
         headers["Content-Type"] = "application/json"
     req = Request("https://api.linode.com/v4/" + path,
                   headers=headers, method="GET" if update is None else "PUT",
                   data=None if update is None else json.dumps(update).encode())
-    with urlopen(req, timeout=20) as response:
-        return json.load(response)
+    try:
+        with urlopen(req, timeout=20) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        if path == "account" and exc.code == 401:
+            raise ValueError("Linode API HTTP 401: check LINODE_TOKEN and any terminal override") from exc
+        raise
 
 
 def api_all(path):
@@ -91,8 +141,8 @@ class Environment:
         check(isinstance(self.release, str) and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?", self.release),
               "release_name must be a lowercase DNS label of at most 52 characters")
         self.values_file = ROOT / f"deploy/values/{name}.local.yaml"
-        self.values = yaml.safe_load((CHART / "values.yaml").read_text())
-        overrides = yaml.safe_load(self.values_file.read_text())
+        self.values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+        overrides = yaml.safe_load(self.values_file.read_text(encoding="utf-8-sig"))
         check(overrides["environment"] == name, "wrong values environment")
         self.certificate = self.values["certificate"] | overrides.get("certificate", {})
         self.ingress_proxy = self.values["ingressProxy"] | overrides.get("ingressProxy", {})
@@ -223,11 +273,12 @@ class Environment:
             self.tf_root.mkdir(mode=0o700, exist_ok=True)
             for path in (*INFRA.glob("*.tf"), INFRA / ".terraform.lock.hcl"):
                 shutil.copyfile(path, self.tf_root / path.name)
-            modules = self.tf_root / "modules"
-            if not modules.is_symlink():
-                modules.symlink_to(INFRA / "modules", target_is_directory=True)
-            check(modules.resolve() == INFRA / "modules", "wrong Terraform module directory")
-            (self.tf_root / "backend_override.tf").write_text('terraform {\n  backend "local" {}\n}\n')
+            module_source = Path(os.path.relpath(INFRA / "modules/linode-aggregator", self.tf_root)).as_posix()
+            (self.tf_root / "backend_override.tf").write_text(
+                'terraform {\n  backend "local" {}\n}\n\n'
+                f'module "aggregator" {{\n  source = {json.dumps(module_source)}\n}}\n',
+                encoding="utf-8",
+            )
             run(self.tf + ["init", "-input=false", "-reconfigure", "-lockfile=readonly",
                            f"-backend-config=path={self.state_path}"])
             return
@@ -456,6 +507,32 @@ class Environment:
                     'go-template={{range $k,$v := .data}}{{if $v}}{{$k}}{{"\\n"}}{{end}}{{end}}']).splitlines()
         check(keys <= set(names), f"missing key in {name}")
 
+    def register_secrets(self):
+        secrets = [(self.values["basicSecret"], BASIC_CREDENTIALS),
+                   (self.values["s3Secret"], WRITER_CREDENTIALS)]
+        if self.integrated and self.values["safeScaleDown"].get("mode", "journal") == "journal":
+            secrets.append((self.values["safeScaleDown"]["readerSecret"], READER_CREDENTIALS))
+        names = [name for name, _ in secrets]
+        check(len(set(names + [self.values["tlsSecret"]])) == len(names) + 1,
+              "use distinct names for the credential and TLS Secrets")
+        self.kubernetes_context()
+        self.kubejson("namespace", self.conn["namespace"])
+        pending = []
+        for name, fields in secrets:
+            exists = get(self.kube + ["get", "secret", name, "--ignore-not-found", "-o", "name"]).strip()
+            if exists:
+                self.check_secret(name, fields.keys())
+                print(f"Secret {name} already exists")
+            else:
+                pending.append((name, fields))
+        require_credentials(variable for _, fields in pending for variable in fields.values())
+        for name, fields in pending:
+            document = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                        "metadata": {"name": name, "namespace": self.conn["namespace"]},
+                        "data": {key: base64.b64encode(os.environ[variable].encode()).decode("ascii")
+                                 for key, variable in fields.items()}}
+            run(self.kube + ["create", "-f", "-"], input=json.dumps(document))
+
     def check_dns(self, service):
         def addresses(host):
             return {ipaddress.ip_address(i[4][0]) for i in
@@ -677,12 +754,21 @@ class Environment:
 
 
 def main():
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     cmd = Path(sys.argv[0]).name
-    parser = argparse.ArgumentParser()
+    args = sys.argv[1:]
+    if cmd == "aggregator":
+        entry = argparse.ArgumentParser()
+        entry.add_argument("command", choices=COMMANDS)
+        cmd = entry.parse_args(args[:1]).command
+        args = args[1:]
+    parser = argparse.ArgumentParser(prog=cmd)
     environments = sorted(template.parent.name for template in
                           (INFRA / "environments").glob("*/connection.example.json"))
-    parser.add_argument("--env", required=True, choices=environments)
+    customer_only = environments == ["customer"]
+    parser.add_argument("--env", required=not customer_only, choices=environments,
+                        default="customer" if customer_only else None)
     if cmd == "apply":
         parser.add_argument("--plan-file", type=Path, required=True)
     if cmd == "deploy":
@@ -699,16 +785,18 @@ def main():
         group.add_argument("--time-field", default="reqTimeSec")
         group.add_argument("--time-column", type=int)
         parser.add_argument("--delimiter", default="\t")
-    a = parser.parse_args()
+    a = parser.parse_args(args)
+    load_credentials(a.env, cmd)
+    if cmd == "account":
+        print(api("account")["euuid"])
+        return 0
+    if cmd == "smoke":
+        require_credentials(BASIC_CREDENTIALS.values())
+    if cmd in ("smoke", "reconcile", "lookup") and any(os.getenv(name) for name in READER_CREDENTIALS.values()):
+        require_credentials(READER_CREDENTIALS.values())
     env = Environment(a.env)
     if cmd == "deploy":
         check(a.profile == env.profile, "--profile must match the environment Helm values")
-    if a.env != "customer" and not os.getenv("LINODE_TOKEN"):
-        matching = [m for line in (ROOT / ".env").read_text().splitlines()
-                    if (m := re.fullmatch(r"\s*(?:export\s+)?LINODE_TOKEN\s*=\s*(.+)", line))]
-        check(len(matching) == 1, "expected one LINODE_TOKEN entry in .env")
-        token, = shlex.split(matching[0][1], comments=True)
-        os.environ["LINODE_TOKEN"] = token
     env.preflight()
     if cmd == "plan":
         env.plan()
@@ -719,6 +807,8 @@ def main():
         env.protect_workers()
     elif cmd == "expose":
         env.expose()
+    elif cmd == "register-secrets":
+        env.register_secrets()
     elif cmd in ("deploy", "verify", "smoke", "bootstrap"):
         env.bootstrap(require_tls=cmd != "deploy" or not env.certificate["enabled"])
         if cmd == "deploy":
@@ -727,21 +817,23 @@ def main():
             env.verify()
     if cmd in ("smoke", "reconcile"):
         env.bucket()
+        s3 = archive.reader(env.values)
         run_id = a.run_id or dt.datetime.now(archive.UTC).strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:12]
         folder = env.work / "runs" / run_id
         if cmd == "smoke":
             archive.send(folder, run_id, env.values, "https://" + env.conn["ingest_host"] + env.values["path"])
-        report = archive.reconcile(folder, env.values, archive.reader(env.values), timeout=a.timeout)
+        report = archive.reconcile(folder, env.values, s3, timeout=a.timeout)
         print(folder / "report.json", json.dumps({k: v for k, v in report.items() if k != "objects"}))
         return 0 if report["passed"] else 1
     if cmd == "lookup":
         env.bucket()
         check(not a.output.exists(), "lookup output already exists")
-        with tempfile.NamedTemporaryFile(dir=a.output.parent) as out:
-            count = archive.lookup(archive.reader(env.values), env.values, a.start_kst, a.end_kst,
-                                   a.arrival_margin_minutes, out, a.time_field, a.time_column, a.delimiter)
-            out.flush()
-            os.link(out.name, a.output)
+        with tempfile.TemporaryDirectory(dir=a.output.parent) as folder:
+            temporary = Path(folder) / "lookup"
+            with temporary.open("wb") as out:
+                count = archive.lookup(archive.reader(env.values), env.values, a.start_kst, a.end_kst,
+                                       a.arrival_margin_minutes, out, a.time_field, a.time_column, a.delimiter)
+            os.link(temporary, a.output)
         print(count, "records", a.output)
     print(cmd, a.env, "OK")
     return 0
