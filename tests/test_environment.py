@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -124,6 +125,94 @@ class EnvironmentTests(unittest.TestCase):
         commands.load_credentials("customer", "smoke")
         self.assertEqual(os.environ, {"LINODE_TOKEN": "terminal-token", "DS2_PASSWORD": password,
                                       "AWS_PROFILE": "reader"})
+
+    def test_storage_target_reaches_helm_and_saved_terraform_plan(self):
+        os.environ.update(bucket_name="customer-archive", endpoint="https://jp-tyo-1.linodeobjects.com/",
+                          access_key="fixture-access", secret_key="fixture-secret")
+        self.values["signingRegion"] = "example"
+        env = self.customer()
+        plan_target = {}
+
+        def api(route):
+            if route == "account":
+                return {"euuid": self.target["account_euuid"]}
+            return {"id": route.split("/")[-1], "capabilities": ["Kubernetes", "Object Storage"]}
+
+        def run(argv, **_kwargs):
+            if "plan" in argv:
+                varfile = next(arg.removeprefix("-var-file=") for arg in argv if arg.startswith("-var-file="))
+                plan_target.update(commands.read(Path(varfile))["target"])
+                self.assertNotIn("fixture-secret", Path(varfile).read_text())
+                filename = next(arg.removeprefix("-out=") for arg in argv if arg.startswith("-out="))
+                Path(filename).write_bytes(b"plan")
+
+        with patch.object(commands, "api", side_effect=api), patch.object(commands, "api_all") as api_all, \
+             patch.object(env, "init"), patch.object(commands, "run", side_effect=run) as calls, \
+             redirect_stdout(io.StringIO()):
+            api_all.return_value = [{"region": "jp-tyo-3", "s3_endpoint": "jp-tyo-1.linodeobjects.com"}]
+            env.preflight()
+            env.plan()
+        api_all.assert_called_once_with("object-storage/endpoints")
+        self.assertEqual(plan_target, env.target)
+        self.assertEqual((plan_target["bucket"], plan_target["bucket_region"], plan_target["s3_endpoint"]),
+                         ("customer-archive", "jp-tyo-3", "jp-tyo-1.linodeobjects.com"))
+        helm = calls.call_args_list[0].args[0]
+        for override in ("bucket=customer-archive", "endpoint=https://jp-tyo-1.linodeobjects.com",
+                         "signingRegion=us-east-1"):
+            self.assertIn(override, helm)
+        self.assertEqual(commands.read(env.varfile)["target"]["bucket"], "test")
+        receipt, = env.work.glob("*.receipt.json")
+        self.assertEqual(commands.read(receipt)["target"], plan_target)
+
+    def test_existing_bucket_uses_its_own_endpoint_and_region(self):
+        os.environ.update(bucket_name="customer-archive", endpoint="customer-archive.jp-osa-1.linodeobjects.com")
+        self.target["existing_bucket"] = True
+        env = self.customer()
+        with patch.object(commands, "api") as api, patch.object(commands, "api_all") as api_all, \
+             patch.object(env, "bucket"), patch.object(commands, "run"):
+            api.side_effect = [{"euuid": self.target["account_euuid"]},
+                               {"id": "test", "capabilities": ["Kubernetes"]},
+                               {"id": "jp-osa", "capabilities": ["Object Storage"]}]
+            api_all.return_value = [
+                {"label": "another-bucket", "region": "jp-tyo-3", "s3_endpoint": "jp-tyo-1.linodeobjects.com"},
+                {"label": "customer-archive", "region": "jp-osa", "s3_endpoint": "jp-osa-1.linodeobjects.com"},
+            ]
+            env.preflight()
+        api_all.assert_called_once_with("object-storage/buckets")
+        self.assertEqual(env.target["bucket_region"], "jp-osa")
+        self.assertEqual(env.values["endpoint"], "https://jp-osa-1.linodeobjects.com")
+
+    def test_storage_endpoint_rejects_another_bucket_or_non_linode_host(self):
+        for endpoint in ("https://unrelated.example.net", "https://other.jp-osa-1.linodeobjects.com",
+                         "https://jp-osa-1.linodeobjects.com:8443", "https://jp-osa-1.linodeobjects.com/path"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "set endpoint"):
+                commands.object_storage_host(endpoint, "customer-archive")
+
+    def test_new_storage_keys_are_used_for_secret_and_archive_reads(self):
+        env = self.customer()
+        (self.directory / "connection.example.json").touch()
+        (self.root / ".env").write_text("bucket_name=customer-archive\nendpoint=jp-osa-1.linodeobjects.com\n"
+                                        "access_key=fixture-access\nsecret_key=fixture-secret\n"
+                                        "DS2_USERNAME=test-user\nDS2_PASSWORD=test-password\n", encoding="utf-8")
+        os.environ.update(AWS_PROFILE="unrelated-aws-profile", AWS_ACCESS_KEY_ID="unrelated-access",
+                          AWS_SECRET_ACCESS_KEY="unrelated-secret")
+        commands.load_credentials("customer", "register-secrets")
+        env = commands.Environment("customer")
+        with patch.object(env, "kubernetes_context"), patch.object(env, "kubejson"), \
+             patch.object(commands, "get", return_value=""), patch.object(commands, "run") as run:
+            env.register_secrets()
+        manifests = [json.loads(call.kwargs["input"]) for call in run.call_args_list]
+        self.assertEqual(base64.b64decode(manifests[1]["data"]["access_key"]), b"fixture-access")
+        self.assertEqual(base64.b64decode(manifests[1]["data"]["secret_key"]), b"fixture-secret")
+        with patch.object(commands.os, "umask"), patch.object(sys, "argv", ["reconcile", "--run-id", "example-run"]), \
+             patch.object(commands, "Environment", return_value=env), patch.object(env, "preflight"), \
+             patch.object(env, "bucket"), patch.object(commands.archive, "reconcile", return_value={"passed": True}) as reconcile, \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(commands.main(), 0)
+        client = reconcile.call_args.args[2]
+        url = client.generate_presigned_url("get_object", Params={"Bucket": "customer-archive", "Key": "one.log.gz"})
+        self.assertEqual(client.meta.endpoint_url, "https://jp-osa-1.linodeobjects.com")
+        self.assertTrue(parse_qs(urlsplit(url).query)["X-Amz-Credential"][0].startswith("fixture-access/"))
 
     def test_register_secrets_validates_all_new_values_and_preserves_existing_secret(self):
         env = self.customer()

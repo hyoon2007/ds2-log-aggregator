@@ -13,9 +13,6 @@
     "control_plane_acl_enabled": true,
     "api_ipv4_cidrs": ["192.0.2.1/32"],
     "worker_firewall_id": null,
-    "bucket": "REPLACE_BUCKET",
-    "s3_endpoint": "s3-customer.example.invalid",
-    "bucket_region": "REPLACE_BUCKET_REGION",
     "existing_bucket": true,
     "retention_days": null
   }

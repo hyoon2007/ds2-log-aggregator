@@ -38,6 +38,9 @@ COMMANDS = (
 BASIC_CREDENTIALS = {"username": "DS2_USERNAME", "password": "DS2_PASSWORD"}
 WRITER_CREDENTIALS = {"access_key": "S3_WRITE_ACCESS_KEY_ID", "secret_key": "S3_WRITE_SECRET_ACCESS_KEY"}
 READER_CREDENTIALS = {"access_key": "AWS_ACCESS_KEY_ID", "secret_key": "AWS_SECRET_ACCESS_KEY"}
+STORAGE_ADDRESS = ("bucket_name", "endpoint")
+STORAGE_CREDENTIALS = {"access_key": "access_key", "secret_key": "secret_key"}
+LINODE_SIGNING_REGION = "us-east-1"
 
 
 def check(condition, msg):
@@ -59,13 +62,15 @@ def read(path):
 
 def load_credentials(environment, cmd):
     names = {"LINODE_TOKEN"}
-    if environment == "customer":
+    if environment == "customer" and cmd != "account":
+        names.update(STORAGE_ADDRESS)
         if cmd in ("register-secrets", "smoke"):
             names.update(BASIC_CREDENTIALS.values())
         if cmd == "register-secrets":
             names.update(WRITER_CREDENTIALS.values())
         if cmd in ("register-secrets", "smoke", "reconcile", "lookup"):
             names.update(READER_CREDENTIALS.values())
+            names.update(STORAGE_CREDENTIALS.values())
             names.add("AWS_PROFILE")
     path = ROOT / ".env"
     if not path.is_file():
@@ -89,13 +94,13 @@ def load_credentials(environment, cmd):
     os.environ.update((name, value) for name, value in values.items() if value)
 
 
-def require_credentials(names):
+def require_settings(names):
     missing = [name for name in names if not os.getenv(name)]
     check(not missing, "set " + ", ".join(missing) + " in .env or the terminal environment")
 
 
 def api(path, update=None):
-    require_credentials(("LINODE_TOKEN",))
+    require_settings(("LINODE_TOKEN",))
     headers = {"Authorization": "Bearer " + os.environ["LINODE_TOKEN"]}
     if update is not None:
         headers["Content-Type"] = "application/json"
@@ -130,12 +135,27 @@ def nodebalancer_ipv4(service):
     return ipv4.pop()
 
 
+def object_storage_host(endpoint, bucket):
+    url = urlsplit(endpoint if "://" in endpoint else "https://" + endpoint)
+    host = url.hostname or ""
+    check(url.scheme == "https" and url.netloc.lower() == host and url.path in ("", "/")
+          and not url.query and not url.fragment, "set endpoint to a Linode Object Storage HTTPS hostname")
+    suffix = ".linodeobjects.com"
+    label = host.removesuffix(suffix)
+    if "." in label:
+        label = label.removeprefix(bucket + ".")
+    check(host.endswith(suffix) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", label),
+          "set endpoint to the Linode Object Storage hostname for bucket_name")
+    return label + suffix
+
+
 class Environment:
     def __init__(self, name):
         self.name = name
         directory = INFRA / "environments" / name
         self.varfile = directory / "terraform.local.json"
-        self.target = read(self.varfile)["target"]
+        self.tfvars = read(self.varfile)
+        self.target = self.tfvars["target"]
         self.conn = read(directory / "connection.local.json")
         self.release = self.conn.get("release_name", DEFAULT_RELEASE)
         check(isinstance(self.release, str) and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?", self.release),
@@ -149,6 +169,20 @@ class Environment:
         self.values.update(overrides)
         t, c, v = self.target, self.conn, self.values
         check(t["environment"] == c["environment"] == name, "wrong target environment")
+        self.storage_from_env = name == "customer" and any(os.getenv(key) for key in (*STORAGE_ADDRESS, *STORAGE_CREDENTIALS))
+        if self.storage_from_env:
+            require_settings(STORAGE_ADDRESS)
+            bucket = os.environ["bucket_name"]
+            check(re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", bucket),
+                  "set bucket_name to the Linode Object Storage bucket name")
+            host = object_storage_host(os.environ["endpoint"], bucket)
+            t.update(bucket=bucket, s3_endpoint=host, bucket_region=None)
+            v.update(bucket=bucket, endpoint="https://" + host)
+            if v["signingRegion"] == "example":
+                v["signingRegion"] = LINODE_SIGNING_REGION
+        else:
+            check(all(t.get(key) for key in ("bucket", "bucket_region", "s3_endpoint")),
+                  "set bucket_name and endpoint in .env")
         self.profile = v["profile"]
         self.integrated = self.profile == "integrated"
         self.statefulset_kind = "statefulsets.apps.kruise.io" if self.integrated else "sts"
@@ -194,6 +228,9 @@ class Environment:
 
     def chart_options(self):
         options = ["-f", str(self.values_file)]
+        if self.storage_from_env:
+            for key in ("bucket", "endpoint", "signingRegion"):
+                options += ["--set-string", f"{key}={self.values[key]}"]
         if self.certificate["enabled"] or self.ingress_proxy["enabled"]:
             host = self.conn.get("ingest_host")
             check(host, "set ingest_host in the environment connection file")
@@ -206,6 +243,12 @@ class Environment:
     def preflight(self):
         t = self.target
         check(api("account")["euuid"].lower() == t["account_euuid"].lower(), "wrong Linode account")
+        if self.storage_from_env:
+            route = "object-storage/buckets" if t["existing_bucket"] else "object-storage/endpoints"
+            regions = {item["region"] for item in api_all(route) if item.get("s3_endpoint") == t["s3_endpoint"]
+                       and (not t["existing_bucket"] or item.get("label") == t["bucket"])}
+            check(len(regions) == 1, "could not identify one Object Storage region; check bucket_name, endpoint and existing_bucket")
+            t["bucket_region"], = regions
         if self.conn.get("nodebalancer_firewall_manual_id") is not None:
             firewall_id = self.conn["nodebalancer_firewall_manual_id"]
             check(type(firewall_id) is int and firewall_id > 0 and not self.values.get("nodeBalancerFirewallId")
@@ -292,7 +335,12 @@ class Environment:
         self.init()
         run(self.tf + ["validate"])
         path = self.work / f"aggregator-{uuid.uuid4().hex}.tfplan"
-        run(self.tf + ["plan", "-input=false", "-lock-timeout=30s", f"-var-file={self.varfile}", f"-out={path}"])
+        with tempfile.TemporaryDirectory(dir=self.work) as folder:
+            varfile = self.varfile
+            if self.storage_from_env:
+                varfile = Path(folder) / "target.tfvars.json"
+                varfile.write_text(json.dumps(self.tfvars), encoding="utf-8")
+            run(self.tf + ["plan", "-input=false", "-lock-timeout=30s", f"-var-file={varfile}", f"-out={path}"])
         stamp = self.stamp(path)
         path.with_suffix(".receipt.json").write_text(json.dumps(stamp))
         print(path)
@@ -508,10 +556,12 @@ class Environment:
         check(keys <= set(names), f"missing key in {name}")
 
     def register_secrets(self):
+        writer = STORAGE_CREDENTIALS if self.storage_from_env else WRITER_CREDENTIALS
         secrets = [(self.values["basicSecret"], BASIC_CREDENTIALS),
-                   (self.values["s3Secret"], WRITER_CREDENTIALS)]
+                   (self.values["s3Secret"], writer)]
         if self.integrated and self.values["safeScaleDown"].get("mode", "journal") == "journal":
-            secrets.append((self.values["safeScaleDown"]["readerSecret"], READER_CREDENTIALS))
+            reader = STORAGE_CREDENTIALS if self.storage_from_env else READER_CREDENTIALS
+            secrets.append((self.values["safeScaleDown"]["readerSecret"], reader))
         names = [name for name, _ in secrets]
         check(len(set(names + [self.values["tlsSecret"]])) == len(names) + 1,
               "use distinct names for the credential and TLS Secrets")
@@ -525,7 +575,7 @@ class Environment:
                 print(f"Secret {name} already exists")
             else:
                 pending.append((name, fields))
-        require_credentials(variable for _, fields in pending for variable in fields.values())
+        require_settings(variable for _, fields in pending for variable in fields.values())
         for name, fields in pending:
             document = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
                         "metadata": {"name": name, "namespace": self.conn["namespace"]},
@@ -791,10 +841,16 @@ def main():
         print(api("account")["euuid"])
         return 0
     if cmd == "smoke":
-        require_credentials(BASIC_CREDENTIALS.values())
-    if cmd in ("smoke", "reconcile", "lookup") and any(os.getenv(name) for name in READER_CREDENTIALS.values()):
-        require_credentials(READER_CREDENTIALS.values())
+        require_settings(BASIC_CREDENTIALS.values())
     env = Environment(a.env)
+    archive_credentials = None
+    if cmd in ("smoke", "reconcile", "lookup"):
+        if env.storage_from_env:
+            require_settings(STORAGE_CREDENTIALS.values())
+            archive_credentials = {"aws_access_key_id": os.environ["access_key"],
+                                   "aws_secret_access_key": os.environ["secret_key"]}
+        elif any(os.getenv(name) for name in READER_CREDENTIALS.values()):
+            require_settings(READER_CREDENTIALS.values())
     if cmd == "deploy":
         check(a.profile == env.profile, "--profile must match the environment Helm values")
     env.preflight()
@@ -817,7 +873,7 @@ def main():
             env.verify()
     if cmd in ("smoke", "reconcile"):
         env.bucket()
-        s3 = archive.reader(env.values)
+        s3 = archive.reader(env.values, archive_credentials)
         run_id = a.run_id or dt.datetime.now(archive.UTC).strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:12]
         folder = env.work / "runs" / run_id
         if cmd == "smoke":
@@ -831,7 +887,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=a.output.parent) as folder:
             temporary = Path(folder) / "lookup"
             with temporary.open("wb") as out:
-                count = archive.lookup(archive.reader(env.values), env.values, a.start_kst, a.end_kst,
+                count = archive.lookup(archive.reader(env.values, archive_credentials), env.values, a.start_kst, a.end_kst,
                                        a.arrival_margin_minutes, out, a.time_field, a.time_column, a.delimiter)
             os.link(temporary, a.output)
         print(count, "records", a.output)

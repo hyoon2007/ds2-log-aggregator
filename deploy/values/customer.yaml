@@ -1,9 +1,7 @@
 environment: customer
 profile: integrated
 stream: ds2-logs
-bucket: example-customer
-endpoint: https://s3-customer.example.invalid
-signingRegion: example
+# The installer supplies the Object Storage settings from .env.
 tlsSecret: ds2-ingest-tls
 certificate:
   enabled: true

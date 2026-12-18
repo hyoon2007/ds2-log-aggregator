@@ -41,18 +41,27 @@ python3 -m venv .venv
 python -m pip install -r scripts/requirements.txt
 ```
 
-Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `target.account_euuid` in `terraform.local.json`. For deployment, fill in `DS2_USERNAME`, `DS2_PASSWORD`, `S3_WRITE_ACCESS_KEY_ID`, and `S3_WRITE_SECRET_ACCESS_KEY`. For archive verification, use a separate read-only `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair or an existing `AWS_PROFILE`. The installer reads `.env`. Variables already set in the terminal take precedence. Restrict access to the file and keep it out of Git and release archives.
+Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `target.account_euuid` in `terraform.local.json`. For Basic authentication, set `DS2_USERNAME` and `DS2_PASSWORD` to the same values you use in the DS2 destination. The installer reads `.env`. Variables already set in the terminal take precedence. Restrict access to `.env` and keep it out of Git and release archives.
+
+| Object Storage field in `.env` | Value |
+| --- | --- |
+| `bucket_name` | Existing Linode bucket name, or the name to use for a new bucket. |
+| `endpoint` | The Object Storage address for the bucket, for example `https://jp-osa-3.linodeobjects.com`. |
+| `access_key` | Linode Access Key with Read/Write access to the bucket. |
+| `secret_key` | Linode Secret Key issued with that Access Key. |
+
+The installer resolves the bucket region through Linode and passes the bucket and endpoint to Terraform and Helm. For a new bucket, set `bucket_name` and `endpoint` first. After Terraform creates the bucket, create a bucket-scoped key and enter `access_key` and `secret_key`. [Manage Linode Object Storage access keys](https://techdocs.akamai.com/cloud-computing/docs/manage-access-keys)
 
 | Input file or service | Required values |
 | --- | --- |
-| `terraform.local.json` | Linode account EUUID, region, cluster name and Kubernetes version, worker type and `worker_autoscaler` bounds, firewall and control plane ACL options, and the Object Storage bucket, region, endpoint, and retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
+| `terraform.local.json` | Linode account EUUID, LKE region, cluster name and Kubernetes version, worker type and `worker_autoscaler` bounds, firewall and control plane ACL options, and bucket retention policy. Set `existing_cluster_id` to the numeric ID of an existing LKE cluster or `null` to create one. Set `existing_bucket` to `true` to reuse a bucket or `false` to create one. |
 | `connection.local.json` | Absolute path to the dedicated kubeconfig, context, namespace, and the public FQDN DS2 will use as `ingest_host`. Specify the Terraform state backend and, when using remote state, its dedicated HTTPS URL. |
-| `customer.local.yaml` | Bucket, HTTPS endpoint, S3 signing region, archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
+| `customer.local.yaml` | Archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
 | DNS and certificates | Authoritative DNS provider and zone, the administrator who will create the A record, ACME contact details, and either the Secret reference for DNS API credentials that can create and remove challenge TXT records or the kind and name of an existing Issuer. |
 
 Set the Terraform state location in `connection.local.json`. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. The backend must support locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`. Provide its credentials through your operating environment. To store Terraform state on the workstation, set `state_backend` to `local` and `state_url` to `null`. Restrict access to `.runtime/customer/terraform.tfstate` and saved plans. Back up the state file.
 
-Create a Basic authentication Secret with keys `username` and `password`, plus an S3 writer Secret with keys `access_key` and `secret_key`. Grant the writer upload access to the target prefix. Use a separate S3 profile with list and read access to that prefix for the operator's `smoke` and `reconcile` commands. Keep the credential values in the customer's secret store and Kubernetes Secrets, and use the Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
+`register-secrets` creates Kubernetes Secrets for the DS2 credentials and Object Storage key. Use Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
 
 ## Network options
 
@@ -158,7 +167,7 @@ Create the Basic authentication and S3 writer Secrets in the namespace prepared 
 ./scripts/verify --env customer
 ```
 
-`register-secrets` uses `.env` to create missing Secrets and checks the required fields in existing Secrets. `verify` checks public DNS and confirms that the server presents the certificate stored in the TLS Secret. `smoke` sends test records using the DS2 credentials and lists and downloads matching objects using the read-only credentials. Use a new `run-id` for each test. Pass the existing `run-id` to `reconcile` to compare the same input again.
+`register-secrets` uses `.env` to create missing Secrets and checks the required fields in existing Secrets. `verify` checks public DNS and confirms that the server presents the certificate stored in the TLS Secret. `smoke` sends test records using the DS2 credentials and lists and downloads matching objects using the Object Storage key in `.env`. Use a new `run-id` for each test. Pass the existing `run-id` to `reconcile` to compare the same input again.
 
 ```sh
 ./scripts/smoke --env customer --run-id baseline-001

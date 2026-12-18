@@ -41,18 +41,27 @@ python3 -m venv .venv
 python -m pip install -r scripts/requirements.txt
 ```
 
-`.env`의 `LINODE_TOKEN`에 설치할 계정의 API 토큰을 입력한다. `./scripts/account`를 실행해 나온 UUID를 `terraform.local.json`의 `target.account_euuid`에 넣는다. 수집기 설치에는 `DS2_USERNAME`, `DS2_PASSWORD`, `S3_WRITE_ACCESS_KEY_ID`, `S3_WRITE_SECRET_ACCESS_KEY`가 필요하다. 저장을 검증할 때는 같은 버킷에 읽기 권한이 있는 `AWS_ACCESS_KEY_ID`와 `AWS_SECRET_ACCESS_KEY`, 또는 기존 `AWS_PROFILE`을 사용한다. 설치기가 `.env`를 읽으며, 터미널에 이미 설정된 값이 있으면 그 값을 우선한다. 실제 `.env`는 설치 담당자만 접근할 수 있게 하고 Git이나 배포 압축 파일에 넣지 않는다.
+`.env`의 `LINODE_TOKEN`에 설치할 계정의 API 토큰을 입력한다. `./scripts/account`의 출력 UUID를 `terraform.local.json`의 `target.account_euuid`에 넣는다. DS2의 Basic 인증에는 `DS2_USERNAME`과 `DS2_PASSWORD`를 입력하고, DS2 목적지에도 같은 값을 쓴다. 설치기가 `.env`를 읽으며, 터미널에 이미 설정된 값이 있으면 그 값을 우선한다. 실제 `.env`는 설치 담당자만 접근할 수 있게 하고 Git이나 배포 압축 파일에 넣지 않는다.
+
+| `.env`의 Object Storage 항목 | 입력값 |
+| --- | --- |
+| `bucket_name` | Cloud Manager의 버킷 이름. 새 버킷이면 만들 이름. |
+| `endpoint` | 버킷의 Object Storage 주소. 예시 `https://jp-osa-3.linodeobjects.com`. |
+| `access_key` | 대상 버킷의 `Read/Write` 권한이 있는 Linode Access Key. |
+| `secret_key` | 위 Access Key와 함께 발급받은 Linode Secret Key. |
+
+설치기는 `endpoint`로 Linode에서 버킷 리전을 확인하고 버킷과 주소를 Terraform과 Helm에 전달한다. 버킷을 새로 만드는 경우 `bucket_name`과 `endpoint`를 먼저 입력한다. 버킷이 생성되면 대상 버킷으로 제한한 키를 발급받아 `access_key`와 `secret_key`에 입력한다. [Linode Object Storage 키 관리](https://techdocs.akamai.com/cloud-computing/docs/manage-access-keys)
 
 | 입력 위치 | 고객에게 받을 값 |
 | --- | --- |
-| `terraform.local.json` | Linode 계정 EUUID, 리전, 클러스터 이름과 Kubernetes 버전, 워커 타입과 `worker_autoscaler` 범위, 방화벽·Control Plane ACL 선택, Object Storage 버킷·리전·endpoint와 보관 정책. `existing_cluster_id`는 기존 LKE의 숫자 ID 또는 신규 생성 시 `null`. `existing_bucket`은 기존 버킷을 사용하면 `true`, 새 버킷을 만들면 `false`. |
+| `terraform.local.json` | Linode 계정 EUUID, LKE 리전, 클러스터 이름과 Kubernetes 버전, 워커 타입과 `worker_autoscaler` 범위, 방화벽·Control Plane ACL 선택, 버킷 보관 정책. `existing_cluster_id`는 기존 LKE의 숫자 ID 또는 신규 생성 시 `null`. `existing_bucket`은 기존 버킷을 사용하면 `true`, 새 버킷을 만들면 `false`. |
 | `connection.local.json` | 전용 kubeconfig의 절대 경로, context, namespace, `ingest_host`에 DS2가 접속할 공개 FQDN, Terraform 상태 방식과 필요한 경우 전용 HTTPS backend URL |
-| `customer.local.yaml` | 버킷·HTTPS endpoint·S3 서명 리전, `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
+| `customer.local.yaml` | `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
 | DNS 및 인증서 | 권한 DNS 공급자와 영역, A 레코드를 등록할 담당자, ACME 연락처, 검증 TXT를 생성·삭제할 권한이 있는 DNS API 자격 증명의 Secret 참조 또는 기존 Issuer의 종류와 이름 |
 
 `connection.local.json`에서 Terraform 상태를 저장할 위치를 설정한다. HTTPS 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 설치 PC에 저장할 경우 `state_backend`를 `local`, `state_url`을 `null`로 설정한다. 상태 파일 `.runtime/customer/terraform.tfstate`와 저장된 plan은 설치 담당자만 접근하도록 제한하고 상태 파일을 백업한다.
 
-Vector용 Basic Secret의 키는 `username`·`password`다. S3 writer Secret의 키는 `access_key`·`secret_key`다. writer에는 대상 경로의 저장 권한을 준다. 운영자가 `smoke`와 `reconcile`을 실행할 때는 대상 접두사의 목록 조회와 객체 읽기 권한이 있는 별도 S3 프로파일을 사용한다. 비밀 값은 고객의 비밀 저장소와 Kubernetes Secret에 두고 Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
+`register-secrets`는 DS2 인증 정보와 Object Storage 키를 각각 Kubernetes Secret으로 등록한다. Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
 
 ## 네트워크 옵션
 
@@ -156,7 +165,7 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-s
 ./scripts/verify --env customer
 ```
 
-`register-secrets`는 `.env`의 값으로 배포에 필요한 Secret을 만들고, 이미 있는 Secret은 필요한 항목만 확인한다. `verify`는 공개 DNS와 실제 서버 인증서가 TLS Secret과 일치하는지 검증한다. `smoke`는 `.env`의 DS2 인증 정보로 테스트 로그를 보내고, 읽기 권한으로 대상 객체를 조회하고 다운로드한다. 테스트마다 새 `run-id`를 쓰고, 같은 입력을 다시 대조할 때는 기존 `run-id`로 `reconcile`을 실행한다.
+`register-secrets`는 `.env`의 값으로 배포에 필요한 Secret을 만들고, 이미 있는 Secret은 필요한 항목만 확인한다. `verify`는 공개 DNS와 실제 서버 인증서가 TLS Secret과 일치하는지 검증한다. `smoke`는 DS2 인증 정보로 테스트 로그를 보내고, `.env`의 Object Storage 키로 대상 객체를 조회하고 다운로드한다. 테스트마다 새 `run-id`를 쓰고, 같은 입력을 다시 대조할 때는 기존 `run-id`로 `reconcile`을 실행한다.
 
 ```sh
 ./scripts/smoke --env customer --run-id baseline-001

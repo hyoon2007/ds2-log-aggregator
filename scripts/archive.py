@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import boto3
 from botocore.config import Config
+from botocore.session import Session
 
 UTC = dt.timezone.utc
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -33,11 +34,15 @@ def digest(line):
     return hashlib.sha256(line).hexdigest()
 
 
-def reader(values):
-    # Reader credentials are supplied by the operator's boto3 profile.
-    return boto3.client("s3", endpoint_url=values["endpoint"], region_name=values["signingRegion"],
-                        config=Config(signature_version="s3v4", s3={"addressing_style":
-                                      "path" if values["forcePathStyle"] else "virtual"}))
+def reader(values, credentials=None):
+    create_client = boto3.client
+    if credentials:
+        # The explicit Object Storage keys are independent of the workstation's AWS profile.
+        session = Session(session_vars={"profile": (None, None, None, None)})
+        create_client = boto3.Session(botocore_session=session).client
+    return create_client("s3", endpoint_url=values["endpoint"], region_name=values["signingRegion"],
+                         config=Config(signature_version="s3v4", s3={"addressing_style":
+                                       "path" if values["forcePathStyle"] else "virtual"}), **(credentials or {}))
 
 
 def objects(s3, bucket, stream, start, end):

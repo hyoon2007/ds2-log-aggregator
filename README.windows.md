@@ -12,7 +12,7 @@ $Python = Join-Path $PWD '.venv\Scripts\python.exe'
 & $Python ./scripts/aggregator --help
 ```
 
-설치 담당자만 접근할 수 있는 폴더에서 `.env`를 사용합니다. 파일에 `LINODE_TOKEN`을 입력하고 `& $Python ./scripts/aggregator account`를 실행해 설치할 계정의 EUUID를 확인합니다. 가이드에 나온 DS2와 Object Storage 인증 정보도 같은 파일에 입력합니다.
+설치 담당자만 접근할 수 있는 폴더에서 `.env`를 사용합니다. `LINODE_TOKEN`을 입력하고 `& $Python ./scripts/aggregator account`를 실행해 설치할 계정의 EUUID를 확인합니다. 버킷 설정에는 `bucket_name`, `endpoint`, `access_key`, `secret_key`를 입력합니다. DS2 인증에는 DS2 목적지와 같은 `DS2_USERNAME`과 `DS2_PASSWORD`를 입력합니다.
 
 설정 파일 작성 후 실행하는 사전 점검은 다음과 같습니다.
 
