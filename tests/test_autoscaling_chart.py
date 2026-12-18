@@ -128,7 +128,7 @@ class TestAutoscalingChart(unittest.TestCase):
         self.assertEqual(vector["sinks"]["metrics"]["flush_period_secs"], 0)
         self.assertEqual(vector["sinks"]["archive"]["retry_strategy"]["status_codes"], [403])
         scaler = live[("ScaledObject", "collector")]["spec"]
-        self.assertEqual((scaler["minReplicaCount"], scaler["maxReplicaCount"]), (2, 8))
+        self.assertEqual((scaler["minReplicaCount"], scaler["maxReplicaCount"]), (2, 5))
         for trigger in scaler["triggers"]:
             self.assertEqual(trigger["metadata"]["serverAddress"], "http://collector-prometheus.default.svc:9090")
             self.assertIn('min(up{job="ds2-collectors"}) == 1', trigger["metadata"]["query"])

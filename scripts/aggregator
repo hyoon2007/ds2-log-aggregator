@@ -33,7 +33,7 @@ FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-i
 LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
 COMMANDS = (
     "account", "apply", "bootstrap", "deploy", "expose", "lookup", "plan", "preflight",
-    "protect-workers", "reconcile", "register-secrets", "smoke", "verify",
+    "prepare-kubeconfig", "protect-workers", "reconcile", "register-secrets", "smoke", "verify",
 )
 BASIC_CREDENTIALS = {"username": "DS2_USERNAME", "password": "DS2_PASSWORD"}
 WRITER_CREDENTIALS = {"access_key": "S3_WRITE_ACCESS_KEY_ID", "secret_key": "S3_WRITE_SECRET_ACCESS_KEY"}
@@ -186,6 +186,9 @@ class Environment:
         self.profile = v["profile"]
         self.integrated = self.profile == "integrated"
         self.statefulset_kind = "statefulsets.apps.kruise.io" if self.integrated else "sts"
+        existing_cluster = t.get("existing_cluster_id")
+        check(existing_cluster is None or (type(existing_cluster) is int and existing_cluster > 0),
+              'target.existing_cluster_id must be JSON null without quotes for a new LKE, or a numeric LKE ID')
         worker_autoscaler = t.get("worker_autoscaler")
         check(self.integrated or not worker_autoscaler, "fixed profile requires a fixed worker pool")
         if self.integrated and t.get("existing_cluster_id") is None:
@@ -413,25 +416,54 @@ class Environment:
         result = get(self.kube + ["get", kind, name, "--ignore-not-found", "-o", "json"])
         return json.loads(result) if result else None
 
-    def kubernetes_context(self, stage_kubeconfig=False):
+    def cluster_api_endpoints(self):
         self.init()
         cluster_id = get(self.tf + ["output", "-raw", "cluster_id"]).strip()
         self.cluster(cluster_id)
         endpoints = {x["endpoint"].rstrip("/") for x in api_all(f"lke/clusters/{cluster_id}/api-endpoints")}
+        return cluster_id, endpoints
+
+    def named_kubeconfig(self, config, endpoints):
+        default_context = config["current-context"]
+        context = next((item for item in config["contexts"] if item["name"] == default_context), None)
+        check(context is not None, "downloaded kubeconfig has no active context")
+        cluster_name = context["context"]["cluster"]
+        server = next((item["cluster"]["server"] for item in config["clusters"]
+                       if item["name"] == cluster_name), "")
+        check(server.rstrip("/") in endpoints, "downloaded kubeconfig does not point to the selected LKE API server")
+        name = self.conn["context"]
+        check(name and not any(item is not context and item["name"] == name for item in config["contexts"]),
+              "invalid or conflicting kubeconfig context")
+        context["name"] = name
+        config["current-context"] = name
+        return config
+
+    def prepare_kubeconfig(self, source):
+        _, endpoints = self.cluster_api_endpoints()
+        path = Path(self.conn["kubeconfig"])
+        check(path.parent.resolve() == self.work.resolve() and not path.is_symlink(),
+              "store the downloaded kubeconfig under the environment runtime directory")
+        check(source.resolve() != path.resolve(), "select the original kubeconfig downloaded from Cloud Manager")
+        config = self.named_kubeconfig(yaml.safe_load(source.read_text(encoding="utf-8-sig")), endpoints)
+        if path.exists():
+            self.named_kubeconfig(yaml.safe_load(path.read_text(encoding="utf-8-sig")), endpoints)
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+                staged = Path(out.name)
+                yaml.safe_dump(config, out)
+            staged.replace(path)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    def kubernetes_context(self, stage_kubeconfig=False):
+        cluster_id, endpoints = self.cluster_api_endpoints()
         path = Path(self.conn["kubeconfig"])
         if stage_kubeconfig and not path.exists():
             check(path.parent.resolve() == self.work, "store the downloaded kubeconfig under the environment runtime directory")
             payload = base64.b64decode(api(f"lke/clusters/{cluster_id}/kubeconfig")["kubeconfig"], validate=True)
-            # Use the kubeconfig context name supplied by LKE before choosing the target context.
-            config = yaml.safe_load(payload)
-            default_context = config["current-context"]
-            contexts = {c["name"]: c["context"] for c in config["contexts"]}
-            server = next(c["cluster"]["server"] for c in config["clusters"]
-                          if c["name"] == contexts[default_context]["cluster"])
-            check(server.rstrip("/") in endpoints, "downloaded kubeconfig does not point to the selected LKE API server")
-            check(self.conn["context"] == default_context or self.conn["context"] not in contexts, "conflicting kubeconfig context")
-            next(c for c in config["contexts"] if c["name"] == default_context)["name"] = self.conn["context"]
-            config["current-context"] = self.conn["context"]
+            config = self.named_kubeconfig(yaml.safe_load(payload), endpoints)
             with path.open("x") as out:
                 yaml.safe_dump(config, out)
         addr = get(self.kube + ["config", "view", "--minify", "-o",
@@ -821,6 +853,8 @@ def main():
                         default="customer" if customer_only else None)
     if cmd == "apply":
         parser.add_argument("--plan-file", type=Path, required=True)
+    if cmd == "prepare-kubeconfig":
+        parser.add_argument("--source", type=Path, required=True)
     if cmd == "deploy":
         parser.add_argument("--profile", required=True, choices=["fixed", "integrated"])
     if cmd in ("smoke", "reconcile"):
@@ -858,6 +892,8 @@ def main():
         env.plan()
     elif cmd == "apply":
         env.apply(a.plan_file.resolve())
+    elif cmd == "prepare-kubeconfig":
+        env.prepare_kubeconfig(a.source)
     elif cmd == "protect-workers":
         env.init()
         env.protect_workers()

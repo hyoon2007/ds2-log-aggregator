@@ -12,7 +12,7 @@ To route to a separate collector Service in the same namespace, set `ingressProx
 
 | Item | Customer default |
 | --- | --- |
-| New standard LKE | Start with two Shared CPU 8GB `g6-standard-4` workers, each with four shared vCPUs and 8GB of RAM. The worker pool and collectors scale between two and eight. Each worker hosts one collector. [Linode instance pricing](https://www.akamai.com/cloud/pricing/cpu) |
+| New standard LKE | Start with two Shared CPU 8GB `g6-standard-4` workers, each with four shared vCPUs and 8GB of RAM. The worker pool and collectors scale between two and five. Each worker hosts one collector. [Linode instance pricing](https://www.akamai.com/cloud/pricing/cpu) |
 | Collector | Vector and the safe scale-down sidecar request `600m` CPU and `640Mi` memory combined per pod. |
 | Collector PVC | `200Gi` per collector. Vector's buffer limit is `160GiB`. About `40Gi` remains for filesystem headroom and the scale-down checkpoint. |
 | Prometheus | One replica requesting `500m` CPU and `1Gi` memory with a separate `20Gi` PVC. Scrapes run every 15 seconds. Retention is limited to 14 days or 16GB of TSDB sample blocks. |
@@ -59,7 +59,7 @@ The installer resolves the bucket region through Linode and passes the bucket an
 | `customer.local.yaml` | Archive path name in `stream` (default `ds2-logs`), any required node selectors, the `basicSecret`, `s3Secret`, and `tlsSecret` references, and `certificate.issuerRef` with `certificate.acme` if you create an Issuer. |
 | DNS and certificates | Authoritative DNS provider and zone, the administrator who will create the A record, ACME contact details, and either the Secret reference for DNS API credentials that can create and remove challenge TXT records or the kind and name of an existing Issuer. |
 
-Set the Terraform state location in `connection.local.json`. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. The backend must support locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`. Provide its credentials through your operating environment. To store Terraform state on the workstation, set `state_backend` to `local` and `state_url` to `null`. Restrict access to `.runtime/customer/terraform.tfstate` and saved plans. Back up the state file.
+Set the Terraform state location in `connection.local.json`. For remote state, set `state_backend` to `http` and use a dedicated HTTPS URL ending in `/aggregator-customer`. The backend must support locking and unlocking through `POST` and `DELETE` at `<state_url>/lock`. Provide its credentials through your operating environment. The template defaults to `state_backend: "local"` and `state_url: null`, which stores Terraform state on the workstation. Restrict access to `.runtime/customer/terraform.tfstate` and saved plans. Back up the state file.
 
 `register-secrets` creates Kubernetes Secrets for the DS2 credentials and Object Storage key. Use Secret names in Helm values. For cert-manager, choose a new `tlsSecret` name before issuing the certificate. Review every `REPLACE_…` value, `.invalid` hostname, documentation IP, and example resource name before filling in the customer values.
 
@@ -98,15 +98,22 @@ PLAN_FILE=/absolute/path/to/approved.tfplan
 ./scripts/apply --env customer --plan-file "$PLAN_FILE"
 ```
 
-After Terraform applies the plan, download the customer LKE kubeconfig to the absolute path in `connection.local.json`. Set `context` in that file to a context in the kubeconfig. Set the environment variables below to the actual installation values. `expose` prepares the ingestion namespace and Service.
+After applying the Terraform plan, download the cluster kubeconfig from Cloud Manager. The first command below checks its API address against the selected LKE cluster. It saves a local copy at the path in `connection.local.json` and sets its context name to the configured `context` value.
 
 ```sh
-export KUBECONFIG=/secure/customer/kubeconfig
-export DS2_CONTEXT=ds2-collector
-export DS2_NAMESPACE=ds2-collector
-export INGEST_HOST=logs.customer.example
+./scripts/prepare-kubeconfig --source "/path/to/downloaded-kubeconfig.yaml"
+connection_value() {
+  python -c 'import json,sys
+with open(sys.argv[1], encoding="utf-8-sig") as f:
+    print(json.load(f)[sys.argv[2]])' \
+    infra/environments/customer/connection.local.json "$1"
+}
+export KUBECONFIG="$(connection_value kubeconfig)"
+export DS2_CONTEXT="$(connection_value context)"
+export DS2_NAMESPACE="$(connection_value namespace)"
+export INGEST_HOST="$(connection_value ingest_host)"
 export TLS_SECRET_NAME=ds2-ingest-tls
-./scripts/expose --env customer
+./scripts/expose
 ```
 
 `expose` installs the Service through Helm and prints the A record when the NodeBalancer IPv4 address has been assigned. If the Service already exists, it reads its address again. Once the DNS record has propagated, the public A record must match the printed IPv4 address. Keep an existing AAAA record only if it points to the same NodeBalancer.

@@ -12,7 +12,7 @@ Terraform으로 LKE와 Object Storage를 준비한다. Helm의 `LoadBalancer` Se
 
 | 항목 | 고객 기본값 |
 | --- | --- |
-| 신규 표준 LKE | Shared CPU 8GB `g6-standard-4` 두 대로 시작한다. 노드당 공유 vCPU 4개와 RAM 8GB다. 워커와 수집기 범위는 각각 2~8대이며 노드마다 수집기 한 대를 배치한다. [Linode 인스턴스 사양](https://www.akamai.com/cloud/pricing/cpu) |
+| 신규 표준 LKE | Shared CPU 8GB `g6-standard-4` 두 대로 시작한다. 노드당 공유 vCPU 4개와 RAM 8GB다. 워커 노드와 수집기 Pod 수는 각각 2~5개이며 노드마다 수집기 한 대를 배치한다. [Linode 인스턴스 사양](https://www.akamai.com/cloud/pricing/cpu) |
 | 수집기 | Vector와 안전 축소 사이드카의 합산 요청은 파드당 CPU `600m`, 메모리 `640Mi`다. |
 | 수집기 PVC | 대당 `200Gi`. Vector 버퍼 상한은 `160GiB`다. 나머지 약 `40Gi`는 파일 시스템 여유 공간과 안전 축소 체크포인트에 사용한다. |
 | Prometheus | 1개, 요청 CPU `500m`과 메모리 `1Gi`, 별도 `20Gi` PVC. 15초 간격으로 수집하며 14일 또는 TSDB 샘플 블록 16GB 한도를 적용한다. |
@@ -59,7 +59,7 @@ python -m pip install -r scripts/requirements.txt
 | `customer.local.yaml` | `stream`에 지정할 로그 보관 경로 이름(기본값 `ds2-logs`), 필요한 노드 선택 조건, `basicSecret`, `s3Secret`, `tlsSecret` 참조, `certificate.issuerRef`와 필요 시 `certificate.acme` |
 | DNS 및 인증서 | 권한 DNS 공급자와 영역, A 레코드를 등록할 담당자, ACME 연락처, 검증 TXT를 생성·삭제할 권한이 있는 DNS API 자격 증명의 Secret 참조 또는 기존 Issuer의 종류와 이름 |
 
-`connection.local.json`에서 Terraform 상태를 저장할 위치를 설정한다. HTTPS 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 설치 PC에 저장할 경우 `state_backend`를 `local`, `state_url`을 `null`로 설정한다. 상태 파일 `.runtime/customer/terraform.tfstate`와 저장된 plan은 설치 담당자만 접근하도록 제한하고 상태 파일을 백업한다.
+`connection.local.json`에서 Terraform 상태를 저장할 위치를 설정한다. HTTPS 저장소를 쓰면 `state_backend`를 `http`로 두고 `/aggregator-customer`로 끝나는 전용 HTTPS URL을 넣는다. `<state_url>/lock`의 `POST`와 `DELETE`로 잠금과 해제를 제공하는 저장소를 사용하고 backend 인증은 운영 환경에서 주입한다. 템플릿의 기본값 `state_backend: "local"`과 `state_url: null`은 상태를 설치 PC에 저장한다. 상태 파일 `.runtime/customer/terraform.tfstate`와 저장된 plan은 설치 담당자만 접근하도록 제한하고 상태 파일을 백업한다.
 
 `register-secrets`는 DS2 인증 정보와 Object Storage 키를 각각 Kubernetes Secret으로 등록한다. Helm 값에는 Secret 이름을 입력한다. cert-manager를 사용할 때는 발급 전에 비어 있는 새 `tlsSecret` 이름을 선택한다. 템플릿의 `REPLACE_…`, `.invalid`, 문서용 IP와 예시 자원 이름을 검토하고 실제 설정값으로 채운다.
 
@@ -96,15 +96,22 @@ PLAN_FILE=/absolute/path/to/approved.tfplan
 ./scripts/apply --env customer --plan-file "$PLAN_FILE"
 ```
 
-Terraform 적용 뒤 고객 LKE의 kubeconfig를 내려받아 `connection.local.json`의 절대 경로에 저장한다. 파일에 있는 context 이름으로 `connection.local.json`의 `context`를 채운다. 아래 환경 변수는 값을 실제 입력과 맞춘다. `expose`가 수신 네임스페이스와 Service를 준비한다.
+Terraform을 적용한 뒤 Cloud Manager에서 고객 LKE의 kubeconfig를 내려받는다. 아래 첫 번째 명령은 해당 파일이 대상 LKE의 API 주소를 사용하는지 확인하고, `connection.local.json`에 지정한 경로에 접속 파일을 저장한다. 저장한 파일의 컨텍스트 이름은 같은 JSON에 입력한 `context` 값이 된다.
 
 ```sh
-export KUBECONFIG=/secure/customer/kubeconfig
-export DS2_CONTEXT=ds2-collector
-export DS2_NAMESPACE=ds2-collector
-export INGEST_HOST=logs.customer.example
+./scripts/prepare-kubeconfig --source "/path/to/downloaded-kubeconfig.yaml"
+connection_value() {
+  python -c 'import json,sys
+with open(sys.argv[1], encoding="utf-8-sig") as f:
+    print(json.load(f)[sys.argv[2]])' \
+    infra/environments/customer/connection.local.json "$1"
+}
+export KUBECONFIG="$(connection_value kubeconfig)"
+export DS2_CONTEXT="$(connection_value context)"
+export DS2_NAMESPACE="$(connection_value namespace)"
+export INGEST_HOST="$(connection_value ingest_host)"
 export TLS_SECRET_NAME=ds2-ingest-tls
-./scripts/expose --env customer
+./scripts/expose
 ```
 
 `expose`는 Helm으로 Service를 먼저 설치하고 NodeBalancer IPv4가 할당되면 아래 형식으로 안내한다. 기존 Service가 있으면 IP를 다시 읽는다. A 레코드 등록 뒤 확인한 공개 주소는 출력된 IPv4와 일치해야 한다. 기존 AAAA 레코드는 같은 NodeBalancer로 연결되는 경우에만 사용한다.

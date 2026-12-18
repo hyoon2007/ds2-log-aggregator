@@ -59,6 +59,38 @@ class EnvironmentTests(unittest.TestCase):
         name = self.target["environment"]
         (self.root / f"deploy/values/{name}.local.yaml").write_text(yaml.safe_dump(self.values))
 
+    def test_cluster_id_rejects_quoted_null(self):
+        self.target["existing_cluster_id"] = "null"
+        self.save()
+        with self.assertRaisesRegex(ValueError, "existing_cluster_id must be JSON null without quotes"):
+            commands.Environment("validation")
+
+    def test_prepare_kubeconfig_uses_configured_name_and_validates_endpoint(self):
+        destination = self.root / ".runtime/validation/kubeconfig"
+        self.conn["kubeconfig"] = str(destination)
+        self.save()
+        environment = commands.Environment("validation")
+        source = self.root / "downloaded config.yaml"
+        server = "https://target.api.example:6443"
+        source.write_text(yaml.safe_dump({
+            "current-context": "downloaded",
+            "contexts": [{"name": "downloaded", "context": {"cluster": "target"}}],
+            "clusters": [{"name": "target", "cluster": {"server": server}}],
+        }))
+        original = source.read_bytes()
+        with patch.object(environment, "cluster_api_endpoints", return_value=("123", {server})):
+            environment.prepare_kubeconfig(source)
+            environment.prepare_kubeconfig(source)
+        output = yaml.safe_load(destination.read_bytes())
+        self.assertEqual(output["current-context"], "c")
+        self.assertEqual(output["contexts"][0]["name"], "c")
+        self.assertEqual(source.read_bytes(), original)
+        stored = destination.read_bytes()
+        with patch.object(environment, "cluster_api_endpoints", return_value=("123", {"https://other.example"})):
+            with self.assertRaisesRegex(ValueError, "does not point to the selected LKE API server"):
+                environment.prepare_kubeconfig(source)
+        self.assertEqual(destination.read_bytes(), stored)
+
     def customer(self):
         self.directory = self.directory.parent / "customer"
         self.directory.mkdir()

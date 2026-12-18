@@ -27,7 +27,7 @@ autoscaling:
   keda:
     enabled: true
     minReplicas: 2
-    maxReplicas: 8
+    maxReplicas: 5
     posts: {threshold: 5}
     compressedBytes: {threshold: 3000000}
     scaleDown:
