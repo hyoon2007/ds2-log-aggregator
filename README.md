@@ -4,16 +4,16 @@ The interactive installer provisions or reuses an LKE cluster and Object Storage
 
 | Platform | Installer download | Run from the extracted folder | Word guide downloads |
 | --- | --- | --- | --- |
-| macOS and glibc-based Linux | [Installer TAR.GZ](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-log-aggregator-installer.tar.gz) | `./install` in a terminal | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-ko-macos-linux.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-en-macos-linux.docx) |
-| Windows 11 x64 preview (Intel or AMD) | [Test ZIP](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-log-aggregator-installer-windows-x64.zip) | `.\install.cmd` in PowerShell | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-ko-windows.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-en-windows.docx) |
+| macOS and glibc-based Linux | [Installer TAR.GZ](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-log-aggregator-installer.tar.gz) | `./install` in a terminal | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-install-ko-macos-linux.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-install-en-macos-linux.docx) |
+| Windows 11 x64 test build (Intel or AMD) | [Test ZIP](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-log-aggregator-installer-windows-x64.zip) | `.\install.cmd` in PowerShell | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-install-ko-windows.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.2/ds2-install-en-windows.docx) |
 
-Download a matching installer and guide from [release v2026.12.21.1](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.21.1). The release notes list the installer checksums.
+Download the installer and matching Word guide from the same release. The release notes list the installer checksums. [Release v2026.12.21.2](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.21.2)
 
 The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. End-to-end installation on Windows hardware or a Windows VM remains unverified. [Windows instructions](README.windows.md)
 
 The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. See [DNS and HTTPS certificates](#dns-and-https-certificates) to choose the certificate mode.
 
-Use matching archives and guide checksums. Maintainers can build both archives from this checkout using Python 3 and internet access:
+Use the guide issued with your installer archive. The SHA-256 value in the guide lets you check that the archive downloaded intact. To build the installers from this source, run these commands with Python 3 and an internet connection:
 
 ```sh
 python3 installer/terminal/package.py
@@ -44,7 +44,9 @@ The default for new installations is the `integrated` profile. The NodeBalancer 
 
 To route to a separate collector Service in the same namespace, set `ingressProxy.upstream.serviceName` and `ingressProxy.upstream.port` in `customer.local.yaml`. The installer uses these values on Helm upgrades. Leave these fields unset for a standard integrated installation to use the release's `aggregator-vector` Service.
 
-The default sidecar supports internal HTTPS and HTTP. To use internal HTTP, set `ingressProxy.upstreamProtocol` to `http` in `customer.local.yaml`. If you run Helm directly, apply the [internal HTTP values overlay](deploy/values/customer-http.yaml) after `customer.yaml`. NGINX receives public traffic over HTTPS. A NetworkPolicy allows access to collector port 8443 from the selected NGINX pods in the same namespace. For a cutover to a separate collector release, set `ingressProxy.upstream.protocol` to `http` on the proxy release and `ingressProxy.additionalProxyRelease` to the existing NGINX release name on the collector release. Verify NetworkPolicy enforcement in the cluster before cutover. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+DS2 connects to NGINX over public HTTPS on TCP 443. In the customer installer and `deploy/values/customer.yaml`, `ingressProxy.upstreamProtocol` defaults to `http` for the connection from NGINX to the collector's internal Service. The chart creates a NetworkPolicy that allows ingress to collector TCP 8443 from the installation's NGINX pods in the same namespace. The cluster network plugin must enforce NetworkPolicy. In an existing namespace, check that other policies selecting the collectors do not also grant access to TCP 8443. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+
+For a cutover to a separate HTTP collector release, set `ingressProxy.upstream.protocol` to `http` on the proxy release and `ingressProxy.additionalProxyRelease` to the existing NGINX release name on the collector release. Verify NetworkPolicy enforcement before directing DS2 traffic to the new collectors.
 
 ## Baseline sizing and assumptions
 
@@ -181,7 +183,7 @@ helm upgrade --install ds2-certificate-reloader reloader \
   --set reloader.watchGlobally=false,reloader.ignoreConfigMaps=true,reloader.reloadStrategy=annotations --wait
 ```
 
-Reloader runs in the customer namespace. If it is already installed there, set `certificate.reloaderDeployment` to the actual Deployment name. In the integrated profile, Reloader rolls NGINX when `tlsSecret` changes. The sidecars load the new certificate on subsequent TLS connections without restarting the collectors. [Install cert-manager with Helm](https://cert-manager.io/docs/installation/helm/) · [Reloader Helm settings](https://docs.stakater.com/reloader/latest/reference/helm-values.html)
+Reloader runs in the customer namespace. If it is already installed there, set `certificate.reloaderDeployment` to the actual Deployment name. Reloader rolls NGINX when `tlsSecret` changes so that the public endpoint presents the renewed certificate. [Install cert-manager with Helm](https://cert-manager.io/docs/installation/helm/) · [Reloader Helm settings](https://docs.stakater.com/reloader/latest/reference/helm-values.html)
 
 ### Choose a DNS-01 Issuer
 
@@ -245,7 +247,7 @@ Each collector batches independently, so several `.log.gz` objects in one hourly
 
 ## Renewal checks and troubleshooting
 
-Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader rolls NGINX when the TLS Secret changes. The sidecars serve the new certificate on subsequent connections with the same collector pods and PVCs. To test renewal, compare pod and PVC UIDs, verify certificate fingerprints, and confirm that a new synthetic request reaches Object Storage. Add alerts for the public certificate expiry and `Certificate` issuance failures to customer monitoring.
+Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader rolls NGINX when the TLS Secret changes. To test renewal, verify the public certificate fingerprint and confirm that a new test request reaches Object Storage. Add alerts for the public certificate expiry and `Certificate` issuance failures to customer monitoring.
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate aggregator \
@@ -256,18 +258,11 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get pvc \
 ./scripts/verify --env customer
 ```
 
-For per-pod checks, port-forward to `pod/aggregator-0` and `pod/aggregator-1` in separate terminals. Compare the fingerprint each pod presents with the public certificate stored in the TLS Secret. Set `TLS_SECRET_NAME` to the Helm `tlsSecret` value.
+Compare the fingerprint served at your public ingestion hostname with the certificate stored in the TLS Secret. Set `INGEST_HOST` to the ingestion hostname and `TLS_SECRET_NAME` to the Helm `tlsSecret` value.
 
 ```sh
-kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward pod/aggregator-0 18443:8443
-kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward pod/aggregator-1 28443:8443
-```
-
-```sh
-for port in 18443 28443; do
-  openssl s_client -connect "127.0.0.1:$port" -servername "$INGEST_HOST" </dev/null |
-    openssl x509 -noout -serial -sha256 -fingerprint
-done
+openssl s_client -connect "$INGEST_HOST:443" -servername "$INGEST_HOST" </dev/null |
+  openssl x509 -noout -serial -sha256 -fingerprint
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get secret "$TLS_SECRET_NAME" \
   -o 'jsonpath={.data.tls\.crt}' | openssl base64 -d -A |
   openssl x509 -noout -serial -sha256 -fingerprint
@@ -278,7 +273,7 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get secret "$TLS_SECRET_NAM
 | `expose` is waiting for an IP | Use `kubectl describe service aggregator` to inspect LKE CCM events and review the customer firewall settings. Run `expose` again after IP assignment. |
 | DNS points to a different address | Use `dig` to compare public A and AAAA answers with the authoritative DNS response. Confirm the expected IPv4 address and rerun `deploy` after the DNS TTL has passed. |
 | The certificate does not become `Ready` in time | In the customer namespace, run `kubectl describe certificate aggregator` and `kubectl get certificaterequests,orders,challenges`. Check DNS API permissions, TXT propagation, CAA records, and CNAME delegation. Fix the problem and rerun the installation command. |
-| The public endpoint still serves the old certificate after a Secret update | Check Reloader and NGINX Deployment status, the mounted Secret, and sidecar logs. Rerun `verify` to check the public endpoint. |
+| The public endpoint still serves the old certificate after a Secret update | Check Reloader and NGINX Deployment status and the Secret mounted by NGINX. Rerun `verify` to check the public endpoint. |
 | The NodeBalancer IPv4 address changes | Run `expose` to read the new address, update the customer's A record, then run `verify`. If the hostname stays the same, certificate renewal continues with the existing DNS-01 configuration. |
 
 ## Access Grafana on LKE

@@ -16,16 +16,16 @@ PROXY = ["--set", "ingressProxy.enabled=true", "--set-string",
          "ingressProxy.upstreamServerName=logs.proxy.test"]
 
 
-def render(*settings):
+def render(*settings, values=VALUES):
     result = subprocess.run(["helm", "template", "aggregator", str(CHART), "--kube-version", "1.36.0",
-                             "-f", str(VALUES), "--set", "certificate.enabled=false", *settings],
+                             "-f", str(values), "--set", "certificate.enabled=false", *settings],
                             env=dict(os.environ, KUBECONFIG=os.devnull),
                             text=True, capture_output=True)
     return result
 
 
-def documents(*settings):
-    manifest = render(*settings)
+def documents(*settings, values=VALUES):
+    manifest = render(*settings, values=values)
     if manifest.returncode:
         raise AssertionError(manifest.stderr)
     return {(item["kind"], item["metadata"]["name"]): item
@@ -128,6 +128,31 @@ class ProxyTemplates(unittest.TestCase):
         self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8443}])
         self.assertEqual([item["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for item in rule["from"]],
                          ["aggregator-ingress", "public-ingress"])
+
+    def test_integrated_customer_defaults_to_public_https_and_restricted_internal_http(self):
+        docs = documents(*PROXY, values=ROOT / "deploy/values/customer.yaml")
+        public = docs[("Service", "aggregator")]["spec"]
+        self.assertEqual(public["ports"][0]["port"], 443)
+        self.assertEqual(public["ports"][0]["targetPort"], "https")
+        nginx = docs[("Deployment", "aggregator-ingress")]["spec"]["template"]
+        self.assertTrue(public["selector"].items() <= nginx["metadata"]["labels"].items())
+        config = docs[("ConfigMap", "aggregator-ingress")]["data"]["nginx.conf"]
+        self.assertIn("listen 8443 ssl;", config)
+        self.assertIn("proxy_pass http://aggregator-vector:8443;", config)
+        vector = docs[("Service", "aggregator-vector")]["spec"]
+        self.assertEqual(vector["type"], "ClusterIP")
+        self.assertEqual(vector["ports"][0]["targetPort"], "http")
+        collectors = docs[("StatefulSet", "aggregator")]["spec"]["template"]
+        drain = next(c for c in collectors["spec"]["containers"] if c["name"] == "drain")
+        self.assertIn({"name": "DS2_INTAKE_PROTOCOL", "value": "http"}, drain["env"])
+        policy = docs[("NetworkPolicy", "aggregator-intake")]["spec"]
+        instance = "app.kubernetes.io/instance"
+        self.assertEqual(policy["podSelector"]["matchLabels"], {instance: collectors["metadata"]["labels"][instance]})
+        intake_rules = [rule for rule in policy["ingress"]
+                        if {"protocol": "TCP", "port": 8443} in rule["ports"]]
+        self.assertEqual(intake_rules, [{"ports": [{"protocol": "TCP", "port": 8443}],
+                                        "from": [{"podSelector": {"matchLabels": {
+                                            instance: nginx["metadata"]["labels"][instance]}}}]}])
 
     def test_proxy_can_point_to_a_separate_http_release_while_its_collector_keeps_tls(self):
         settings = (*PROXY,"--set","ingressProxy.routeTraffic=true")

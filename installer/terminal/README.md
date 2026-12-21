@@ -12,6 +12,8 @@ The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and the kubect
 
 The collector uses the public `collector-drain` v0.4.0 image pinned by digest in `Source/deploy/values/customer.yaml`.
 
+DS2 connects to the public NGINX endpoint over HTTPS. Within Kubernetes, NGINX connects to the collector over HTTP. A NetworkPolicy restricts access to the collector's TCP 8443 port to the installation's NGINX pods in the same namespace. Use a cluster network plugin that enforces Kubernetes NetworkPolicy.
+
 1. Start a new installation or resume a saved installation. Enter the values at the prompts, or put copies of `.env.example` and `installation.example.json` named `.env` and `installation.json` in the current folder. The installer hides token and password input.
 2. Confirm the Linode account. Choose whether to create or reuse the LKE cluster and Object Storage bucket independently, and select a [certificate mode](#dns-and-https). Review and approve the Terraform plan. For a new bucket, separately approve a bucket-scoped read/write key or enter an existing key.
 3. Ask the DNS administrator to create the A record displayed by the installer. Follow the prompts for the selected certificate mode.

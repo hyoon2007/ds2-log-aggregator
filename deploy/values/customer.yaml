@@ -21,6 +21,7 @@ nodeSelector:
 ingressProxy:
   enabled: true
   routeTraffic: true
+  upstreamProtocol: http
   upstreamTimeoutSeconds: 15
 autoscaling:
   enabled: true
