@@ -13,20 +13,13 @@ The Windows test build uses native Windows tools and needs no WSL. Package integ
 
 The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. See [DNS and HTTPS certificates](#dns-and-https-certificates) to choose the certificate mode.
 
-Use the guide issued with your installer archive. The SHA-256 value in the guide lets you check that the archive downloaded intact. To build the installers from this source, run these commands with Python 3 and an internet connection:
-
-```sh
-python3 installer/terminal/package.py
-python3 installer/terminal/package.py --windows
-```
-
-See the [interactive installer README](installer/terminal/README.md) for the supported flows.
+Extract the archive and run the launcher shown in the table. Follow the matching Word guide and use its SHA-256 value to check that the download is intact. For manual installation from a Git checkout, start at [Installation inputs](#installation-inputs).
 
 ## DNS and HTTPS certificates
 
 In either certificate mode, the DNS administrator creates the **A record** that maps the ingestion hostname to the NodeBalancer IPv4 address displayed by the installer. **DNS-01** verifies control of the domain through a TXT record at `_acme-challenge.<hostname>`. [Let’s Encrypt DNS-01 challenge](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
 
-- **Manual DNS-01.** The installer requests the certificate and displays the TXT name and value. The DNS administrator adds the record and returns to the installer to continue. Before expiry, reopen the completed installation, choose **Renew the manual HTTPS certificate?**, and register the new TXT record when prompted.
+- **Manual DNS-01.** The installer displays the TXT name and value. The DNS administrator adds the record and returns to the installer to continue. Before expiry, reopen the saved installation, choose **Renew the manual HTTPS certificate?**, and add the new TXT record. After issuance, the installer updates the TLS Secret and restarts NGINX.
 - **Automatic DNS-01 with cert-manager.** cert-manager uses the DNS provider’s API to create and remove the challenge TXT record and manages certificate issuance and renewal.
 
 For automatic DNS-01, choose a setup option in the installer.
@@ -34,15 +27,15 @@ For automatic DNS-01, choose a setup option in the installer.
 | Option | What to prepare and enter |
 | --- | --- |
 | **Configure Cloudflare DNS** | Enter the DNS zone, a Let’s Encrypt contact email, and a Cloudflare API token with DNS Edit and Zone Read access for the zone. You can also provide the name and key of an existing Kubernetes Secret in the collector namespace. The installer creates the namespaced `Issuer` and configures it to use Cloudflare for the TXT challenge. [Cloudflare DNS-01 setup](https://cert-manager.io/docs/configuration/acme/dns01/cloudflare/) |
-| **Use an existing DNS-01 Issuer or ClusterIssuer** | Ask the cluster administrator to prepare a production Let’s Encrypt issuer with a DNS-01 solver for your provider and domain, such as Akamai DNS or Amazon Route 53. Enter only the resource kind and name, for example `ClusterIssuer` and `letsencrypt-dns01`. An `Issuer` must be in the collector namespace. A `ClusterIssuer` is cluster-scoped and can be referenced from multiple namespaces. [Issuer scope](https://cert-manager.io/docs/concepts/issuer/#namespaces), [supported DNS providers](https://cert-manager.io/docs/configuration/acme/dns01/#supported-dns01-providers) |
+| **Use an existing DNS-01 Issuer or ClusterIssuer** | Ask the cluster administrator to prepare a production Let’s Encrypt issuer that uses DNS-01 for all its solvers. It can use a provider such as Akamai DNS or Amazon Route 53. Enter the resource kind and name, for example `ClusterIssuer` and `letsencrypt-dns01`. An `Issuer` must be in the collector namespace. A `ClusterIssuer` is cluster-scoped and can be referenced from multiple namespaces. [Issuer scope](https://cert-manager.io/docs/concepts/issuer/#namespaces) · [Supported DNS providers](https://cert-manager.io/docs/configuration/acme/dns01/#supported-dns01-providers) |
 
 An `Issuer` or `ClusterIssuer` is a cert-manager resource that specifies the certificate authority and how to authorize domain validation, including the DNS API configuration. If the DNS administrator can edit TXT records but DNS API access is unavailable, choose manual DNS-01.
 
-The following sections cover the manual CLI and operating settings. You can also supply a preissued TLS certificate and key when installing directly through the CLI.
+## Deployment overview
 
-The default for new installations is the `integrated` profile. The NodeBalancer forwards TCP 443 to two NGINX replicas. NGINX reaches Vector and the safe scale-down sidecar through the internal `aggregator-vector` Service. KEDA reads metrics from Prometheus and scales the OpenKruise StatefulSet. [Shared installation values](deploy/values/customer.yaml) · [Operational cautions](#operational-cautions) · [Test results](TEST_RESULTS.en.md)
+The default for new installations is the `integrated` profile. The NodeBalancer forwards TCP 443 to two NGINX replicas. NGINX reaches the collector pods through the internal `aggregator-vector` Service. Each collector pod runs Vector and the safe scale-down sidecar. KEDA reads Prometheus metrics to set the desired number of collector pods. [Shared installation values](deploy/values/customer.yaml) · [Operational cautions](#operational-cautions) · [Test results](TEST_RESULTS.en.md)
 
-To route to a separate collector Service in the same namespace, set `ingressProxy.upstream.serviceName` and `ingressProxy.upstream.port` in `customer.local.yaml`. The installer uses these values on Helm upgrades. Leave these fields unset for a standard integrated installation to use the release's `aggregator-vector` Service.
+For a source-based deployment that routes to a separate collector Service in the same namespace, set `ingressProxy.upstream.serviceName` and `ingressProxy.upstream.port` in `customer.local.yaml`. Helm uses those values during upgrades. Keep the default settings to use the same release's `aggregator-vector` Service.
 
 DS2 connects to NGINX over public HTTPS on TCP 443. In the customer installer and `deploy/values/customer.yaml`, `ingressProxy.upstreamProtocol` defaults to `http` for the connection from NGINX to the collector's internal Service. The chart creates a NetworkPolicy that allows ingress to collector TCP 8443 from the installation's NGINX pods in the same namespace. The cluster network plugin must enforce NetworkPolicy. In an existing namespace, check that other policies selecting the collectors do not also grant access to TCP 8443. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
@@ -52,20 +45,19 @@ For a cutover to a separate HTTP collector release, set `ingressProxy.upstream.p
 
 | Item | Customer default |
 | --- | --- |
-| New standard LKE | Start with two Shared CPU 8GB `g6-standard-4` workers, each with four shared vCPUs and 8GB of RAM. The worker pool and collectors scale between two and five. Each worker hosts one collector. [Linode instance pricing](https://www.akamai.com/cloud/pricing/cpu) |
-| Collector | Vector and the safe scale-down sidecar request `600m` CPU and `640Mi` memory combined per pod. |
-| Collector PVC | `200Gi` per collector. Vector's buffer limit is `160GiB`. About `40Gi` remains for filesystem headroom and the scale-down checkpoint. |
-| Prometheus | One replica requesting `500m` CPU and `1Gi` memory with a separate `20Gi` PVC. Scrapes run every 15 seconds. Retention is limited to 14 days or 16GB of TSDB sample blocks. |
-| Other components | OpenKruise, KEDA, and two NGINX replicas share these workers. Use an existing Grafana instance or install it separately. |
-| Initial PVC capacity | `2 × 200Gi + 20Gi = 420Gi`. Collector PVCs persist after scale-down, and volume charges continue until the volumes are removed. |
+| LKE worker nodes | Two Shared CPU 8 GB nodes (`g6-standard-4`, four shared vCPUs each). LKE can scale the node pool from two to five nodes. [Linode instance plans](https://www.akamai.com/cloud/pricing/cpu) |
+| Collector pods | KEDA scales from two to five pods, with at most one collector pod from the release per worker node. Vector and the sidecar request `600m` CPU and `640Mi` memory per pod. |
+| Collector storage | One `200Gi` PVC per pod, with up to `160GiB` for Vector's disk buffer. |
+| Prometheus | One pod requests `500m` CPU and `1Gi` memory, uses a `20Gi` PVC, and scrapes every 15 seconds. Retention uses the first of two thresholds, 14 days or 16 GiB (`16GB` in the flag). The size calculation includes the write-ahead log and current data chunks. [Prometheus storage](https://prometheus.io/docs/prometheus/latest/storage/#operational-aspects) |
+| Initial PVC capacity | `2 × 200Gi + 20Gi = 420Gi`. Collector PVCs persist after scale-down and incur charges until removed. |
 
-Size for the actual DS2 traffic, POST frequency, and record sizes. Use the measured rate of incoming uncompressed data to estimate how long a `160GiB` buffer can absorb an outage. Allow for actual filesystem usage and the time required to add workers and attach volumes. The checkpoint stores accepted and delivered counts and the pod and PVC identities when scale-down begins. [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
+CPU and memory requests are used for pod placement. Account for NGINX, KEDA, OpenKruise, LKE system pods, and optional add-ons when checking each node's allocatable capacity. Grafana is managed separately. Use actual DS2 POST rates, record sizes, and disk buffer growth when sizing for peak traffic and storage outages. [Kubernetes node allocatable capacity](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/#node-allocatable) · [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
 
 For an existing LKE cluster, the operator manages worker types and autoscaling limits. Follow the Linode CSI offline procedure for existing PVC expansion. [Linode CSI deployment and volume expansion](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
 ## Installation inputs
 
-Clone the repository or extract the archive and start at its root. Use Terraform 1.9 or later within the 1.x series, Helm 3, and Python 3.10 or later. Use kubectl `v1.36.x` for LKE 1.36 and `v1.37.x` for LKE 1.37. DNS and certificate checks use `dig` and `openssl`. The workstation needs access to the Terraform provider and the cluster needs access to container images. Keep `customer` so the installer can locate its configuration files. Set the actual cluster, bucket, and namespace names in those files.
+Run this section and the numbered CLI steps from the root of a GitHub source checkout. Use Terraform 1.9 or later within the 1.x series, Helm 3, and Python 3.10 or later. Use kubectl `v1.36.x` for LKE 1.36 and `v1.37.x` for LKE 1.37. The DNS and certificate examples use `dig` and `openssl`. The workstation needs access to the Terraform provider and the cluster needs access to container images. Keep the `customer` configuration key to locate the files. Enter the actual cluster, bucket, and namespace names in those files.
 
 ```sh
 umask 077
@@ -79,7 +71,7 @@ python3 -m venv .venv
 python -m pip install -r scripts/requirements.txt
 ```
 
-Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `target.account_euuid` in `terraform.local.json`. For Basic authentication, set `DS2_USERNAME` and `DS2_PASSWORD` to the same values you use in the DS2 destination. The installer reads `.env`. Variables already set in the terminal take precedence. Restrict access to `.env` and keep it out of Git and release archives.
+Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `target.account_euuid` in `terraform.local.json`. Set `DS2_USERNAME` and `DS2_PASSWORD` to the same Basic authentication values used in the DS2 destination. In the source CLI, variables already set in the terminal take precedence over `.env`. The interactive installer uses the selected installation's `.env` and gives precedence to new credentials entered at its prompts. Restrict access to `.env` and keep it out of Git and release archives.
 
 | Object Storage field in `.env` | Value |
 | --- | --- |
@@ -88,7 +80,7 @@ Set `LINODE_TOKEN` in `.env`. Run `./scripts/account` and copy its output to `ta
 | `access_key` | Linode Access Key with Read/Write access to the bucket. |
 | `secret_key` | Linode Secret Key issued with that Access Key. |
 
-The installer resolves the bucket region through Linode and passes the bucket and endpoint to Terraform and Helm. For a new bucket, set `bucket_name` and `endpoint` first. After Terraform creates the bucket, create a bucket-scoped key and enter `access_key` and `secret_key`. [Manage Linode Object Storage access keys](https://techdocs.akamai.com/cloud-computing/docs/manage-access-keys)
+The installer resolves the bucket region through Linode and passes the bucket and endpoint to Terraform and Helm. For a new bucket with the source CLI, set `bucket_name` and `endpoint` first. After Terraform creates the bucket, create a bucket-scoped key and enter `access_key` and `secret_key`. In the interactive installer, you can approve creation of a bucket-scoped key or enter an existing key. [Manage Linode Object Storage access keys](https://techdocs.akamai.com/cloud-computing/docs/manage-access-keys)
 
 | Input file or service | Required values |
 | --- | --- |
@@ -116,7 +108,9 @@ Issue the dedicated firewall token in the installation account. Grant **Account,
 
 Allow approved DS2 and verification sources to reach the ingestion address on TCP 443. DNS-01 works with inbound TCP 80 closed. Allow cert-manager to reach ACME and the DNS provider API over HTTPS and to resolve the DNS challenge records. For zones with a CAA policy, check that `letsencrypt.org` is authorized to issue the certificate. [Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
 
-If you set `cloud_firewall_id`, add a top-level setting such as `nodePort: 30443` alongside `stream` in `deploy/values/customer.local.yaml`. Use the TCP port that the firewall allows from the NodeBalancer backends (`192.168.255.0/24`). Preflight stops and reports the configuration file if the port is missing or blocked. The public HTTPS port is 443. [LKE network and firewall configuration](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
+With the source CLI, add a top-level setting such as `nodePort: 30443` alongside `stream` in `deploy/values/customer.local.yaml` when setting `cloud_firewall_id`. The interactive installer prompts for this port when attaching a firewall and defaults to `30443`. Use the worker NodePort allowed from the NodeBalancer backend range (`192.168.255.0/24`). Preflight reports a missing or blocked worker port. The public HTTPS port is 443. The firewall also needs to allow LKE's internal worker and control plane traffic. [LKE network and firewall configuration](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
+
+When checking public ingest capacity, account for the NodeBalancer's default limit of 20 new TCP connections per second from each client IP. DS2 traffic with connection reuse can send multiple POSTs on a connection. [LKE LoadBalancer annotations](https://techdocs.akamai.com/cloud-computing/docs/get-started-with-load-balancing-on-an-lke-cluster#annotations-reference)
 
 If the approved firewall contains public ICMP rules, list their names in `public_icmp_rules` in `connection.local.json`. Preflight accepts named, approved ICMP rules and reports any other inbound rule that accepts all IPv4 or IPv6 sources. Restrict the source ranges of the reported rules in Cloud Manager before retrying. Earlier configuration files with one `public_icmp_rule` value continue to work.
 
@@ -168,9 +162,11 @@ dig +short "$INGEST_HOST" A
 dig +short "$INGEST_HOST" AAAA
 ```
 
-## 2. Prepare cert-manager and Reloader
+## 2. Prepare TLS for the source CLI
 
-The interactive installer prepares cert-manager and Reloader when you choose automatic DNS-01. Use the commands below for a manual CLI setup. Reuse an existing cert-manager installation if the cluster administrator has approved it. For a new installation, choose a version compatible with the cluster's Kubernetes version. Match `KUBECONFIG`, `DS2_CONTEXT`, and `DS2_NAMESPACE` with `connection.local.json`. Set the version variables to pinned, reviewed versions.
+### Automatic DNS-01 with cert-manager
+
+The interactive installer prepares cert-manager and Reloader when you choose automatic DNS-01. To set up this mode with the source CLI, use the commands below. Reuse an existing cert-manager installation if the cluster administrator has approved it. For a new installation, choose a version compatible with the cluster's Kubernetes version. Match `KUBECONFIG`, `DS2_CONTEXT`, and `DS2_NAMESPACE` with `connection.local.json`. Set the version variables to pinned, reviewed versions.
 
 ```sh
 helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
@@ -187,7 +183,7 @@ Reloader runs in the customer namespace. If it is already installed there, set `
 
 ### Choose a DNS-01 Issuer
 
-- To reuse an Issuer, set `certificate.issuerRef.kind` to `Issuer` or `ClusterIssuer` and provide its name. The installer checks for the production Let’s Encrypt ACME server and a DNS-01 solver. Place a namespaced `Issuer` in the same namespace as Vector.
+- To reuse an issuer, set `certificate.issuerRef.kind` to `Issuer` or `ClusterIssuer` and provide its name. The installer checks for the production Let’s Encrypt ACME server and requires every configured solver to use DNS-01. Place a namespaced `Issuer` in the collector namespace.
 - To let the chart create the Issuer, set `issuerRef.kind: Issuer` and provide the contact, ACME account key Secret name, and DNS provider's `dns01` settings under `certificate.acme`. Use the Cloudflare example's `tlsSecret` and `certificate` settings in `deploy/values/customer.local.yaml`, then adjust the solver configuration and Secret names for your provider. [Shared DNS-01 Helm example](examples/dns01.yaml)
 
 If granting write access to the production DNS zone is difficult, use a CNAME to delegate `_acme-challenge.<ingestion-domain>` to a dedicated validation zone and set `cnameStrategy: Follow` under `dns01`. Scope the DNS API credentials to the zone that holds the challenge TXT records. [cert-manager DNS-01 providers and delegation](https://cert-manager.io/docs/configuration/acme/dns01/)
@@ -203,9 +199,20 @@ cmctl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" renew ds2-dns01-staging
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate ds2-dns01-staging -w
 ```
 
+### Use a certificate and key already issued
+
+Set `certificate.enabled: false` in `deploy/values/customer.local.yaml` and set `tlsSecret` to the Kubernetes TLS Secret name. Set `TLS_SECRET_NAME` to that same value. Reuse an existing Secret that holds the intended certificate and key, or create one after `expose` has prepared the namespace.
+
+```sh
+kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" create secret tls "$TLS_SECRET_NAME" \
+  --cert=/path/to/fullchain.pem --key=/path/to/privkey.pem
+```
+
 ## 3. Issue the production certificate and deploy the integrated profile
 
-Create the Basic authentication and S3 writer Secrets in the namespace prepared by `expose`. The default names are `ds2-ingest-basic` and `ds2-archive-writer`. If you changed them in your inputs, use the selected names. Run `kubectl get storageclass` to check that the class named in `storageClass` uses the `Retain` PV reclaim policy. Run the commands below after the customer's A record has propagated. On a new managed-TLS installation, `deploy` configures the Issuer reference and `Certificate` in the same Helm release. Once the `Certificate` is `Ready` and the TLS Secret holds the certificate and key, it deploys NGINX, the internal collectors, and Prometheus behind the same endpoint. The installer installs OpenKruise 1.9.2 and KEDA 2.21.0 via Helm, or uses compatible existing installations after checking CRDs and the external metrics API. Helm and CRD operations require cluster-wide privileges. Confirm the Kubernetes version against both tools' support and integration checks before customer approval. On a rerun against a running managed StatefulSet, it skips the stage that would disable the collectors.
+Run the commands below after the customer's A record has propagated. `register-secrets` creates or checks the Basic authentication and S3 writer Secrets in the namespace prepared by `expose`. The default Secret names are `ds2-ingest-basic` and `ds2-archive-writer`. Run `kubectl get storageclass` to check that the class named in `storageClass` uses the `Retain` PV reclaim policy.
+
+For a new deployment using cert-manager, `deploy` configures the issuer reference and `Certificate` in the Helm release, then waits for the certificate before deploying NGINX, collector pods, and Prometheus. A rerun skips the certificate-only stage once the StatefulSet exists. The installer uses OpenKruise 1.9.2 and KEDA 2.21.0, and checks CRDs and the external metrics API when reusing an existing installation. Helm and CRD operations require cluster-wide privileges.
 
 ```sh
 ./scripts/register-secrets --env customer
@@ -213,7 +220,7 @@ Create the Basic authentication and S3 writer Secrets in the namespace prepared 
 ./scripts/verify --env customer
 ```
 
-`register-secrets` uses `.env` to create missing Secrets and checks the required fields in existing Secrets. `verify` checks public DNS and confirms that the server presents the certificate stored in the TLS Secret. `smoke` sends test records using the DS2 credentials and lists and downloads matching objects using the Object Storage key in `.env`. Use a new `run-id` for each test. Pass the existing `run-id` to `reconcile` to compare the same input again.
+`verify` checks public DNS and the HTTPS connection. In cert-manager mode it also compares the public certificate with the certificate in the TLS Secret. `smoke` sends test records with the DS2 credentials and uses the Object Storage key to compare the saved records. Use a new `run-id` for each test. Pass the original ID to `reconcile` to compare the same inputs again.
 
 ```sh
 ./scripts/smoke --env customer --run-id baseline-001
@@ -222,9 +229,11 @@ Create the Basic authentication and S3 writer Secrets in the namespace prepared 
 
 Use HTTP `200` in `.runtime/customer/runs/<run-id>/responses.jsonl` to confirm that the collector accepted the request. Check the same run's `report.json` for the comparison with the Object Storage archive. After HTTP `200`, Vector may still be batching records or retrying the upload.
 
-Set the DS2 Custom HTTPS destination to `https://<customer-ingestion-FQDN>/ds2`. If you changed the Helm `path`, use that path. The Object Storage path is `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/collector=<pod-uid>/`, and the partition uses UTC. Both customer profiles send each batch after `5` seconds (`batchSeconds`) or `50,000,000` bytes (`batchBytes`), whichever comes first. Each collector batches separately, so several `.log.gz` objects can share an hourly partition.
+Set the DS2 Custom HTTPS destination to `https://<customer-ingestion-FQDN>/ds2`. If you changed the Helm `path`, use that path. The integrated profile stores logs under `ds2/<stream>/ingest_date=YYYY-MM-DD/hour=HH/collector=<pod-uid>/`. The default fixed profile ends its prefix at `hour=HH/`. Both use UTC for their partitions.
 
-For an existing manual TLS installation, set `certificate.enabled: false` and use the current `tlsSecret`. Before switching to automatic renewal, plan the transition for the current certificate, Secret ownership, and the new `Certificate` resource.
+Both profiles flush a batch at 5 seconds or 50,000,000 bytes, whichever comes first. Vector applies the size threshold to events before serialization and compression. Each collector pod batches separately, so several `.log.gz` objects can share an hourly partition. [Vector S3 batch settings](https://vector.dev/docs/reference/configuration/sinks/aws_s3/#batch)
+
+Before switching an existing manual TLS installation to automatic renewal, plan the transition for the current certificate, Secret ownership, and the new `Certificate` resource.
 
 An existing fixed installation may keep using `deploy/values/customer-fixed.yaml` and `worker_autoscaler: null`. Install the integrated profile in a separate namespace. Plan to empty the fixed collectors' buffers and switch the endpoint before replacing an existing fixed deployment.
 
@@ -247,7 +256,9 @@ Each collector batches independently, so several `.log.gz` objects in one hourly
 
 ## Renewal checks and troubleshooting
 
-Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader rolls NGINX when the TLS Secret changes. To test renewal, verify the public certificate fingerprint and confirm that a new test request reaches Object Storage. Add alerts for the public certificate expiry and `Certificate` issuance failures to customer monitoring.
+### Automatic renewal with cert-manager
+
+Read `status.renewalTime` for the next scheduled renewal and `status.revision` and `status.notAfter` for issuance details. Reloader rolls NGINX when the TLS Secret changes. Monitor certificate expiry and `Certificate` issuance failures.
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get certificate aggregator \
@@ -258,7 +269,9 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get pvc \
 ./scripts/verify --env customer
 ```
 
-Compare the fingerprint served at your public ingestion hostname with the certificate stored in the TLS Secret. Set `INGEST_HOST` to the ingestion hostname and `TLS_SECRET_NAME` to the Helm `tlsSecret` value.
+### Check the certificate served by NGINX
+
+Use this check after either certificate renewal method. It also lets you check that a manually renewed certificate matches the TLS Secret. Set `INGEST_HOST` to the public ingestion hostname and `TLS_SECRET_NAME` to the Helm `tlsSecret` value. Compare the two fingerprints, then send a test request and confirm that its records reach Object Storage.
 
 ```sh
 openssl s_client -connect "$INGEST_HOST:443" -servername "$INGEST_HOST" </dev/null |
@@ -273,7 +286,7 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get secret "$TLS_SECRET_NAM
 | `expose` is waiting for an IP | Use `kubectl describe service aggregator` to inspect LKE CCM events and review the customer firewall settings. Run `expose` again after IP assignment. |
 | DNS points to a different address | Use `dig` to compare public A and AAAA answers with the authoritative DNS response. Confirm the expected IPv4 address and rerun `deploy` after the DNS TTL has passed. |
 | The certificate does not become `Ready` in time | In the customer namespace, run `kubectl describe certificate aggregator` and `kubectl get certificaterequests,orders,challenges`. Check DNS API permissions, TXT propagation, CAA records, and CNAME delegation. Fix the problem and rerun the installation command. |
-| The public endpoint still serves the old certificate after a Secret update | Check Reloader and NGINX Deployment status and the Secret mounted by NGINX. Rerun `verify` to check the public endpoint. |
+| The public endpoint still serves the old certificate after a Secret update | Check the NGINX rollout and mounted Secret. For automatic renewal, check Reloader as well. Compare the public and Secret fingerprints. |
 | The NodeBalancer IPv4 address changes | Run `expose` to read the new address, update the customer's A record, then run `verify`. If the hostname stays the same, certificate renewal continues with the existing DNS-01 configuration. |
 
 ## Access Grafana on LKE
@@ -299,7 +312,9 @@ If several operators need access without port forwarding, route the customer's V
 
 ## Check autoscaling and Prometheus
 
-In `deploy/values/customer.yaml`, the initial per-collector targets are `5` authenticated POSTs/s or `3,000,000` gzip bytes/s. The latter assumes `3,000 hits/s × 1,000 bytes/hit`. Tune both when real DS2 batch sizes and compression ratios are available. The KEDA queries average two minutes and treat missing series or failed scrapes as unavailable, which prevents scale-down. After 30 minutes of stabilization, KEDA requests one removal at a time. OpenKruise removes the collector from readiness and holds deletion until the sidecar confirms delivery and an empty buffer. The LKE autoscaler skips the collector's worker until that pod has been removed. [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
+KEDA uses two-minute averages of authenticated POSTs and gzip bytes received. The initial targets per collector pod are 5 POSTs/s and 3,000,000 gzip bytes/s. Either metric can request more pods. Tune the byte target using DS2's measured compressed traffic. To estimate it from edge hits per second, multiply by the measured number of gzip bytes per hit. [Customer Helm values](deploy/values/customer.yaml) · [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
+
+When a required metric query is unavailable, the Horizontal Pod Autoscaler (HPA) skips scale-down. It uses a 30-minute scale-down stabilization window and allows at most one pod removal per 180 seconds. OpenKruise marks the selected collector pod unready and holds deletion until the sidecar confirms delivery and an empty buffer. The LKE autoscaler keeps the worker node while that collector pod remains on it. [Kubernetes HPA](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#algorithm-details)
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" get scaledobject,hpa,pod,pvc
@@ -316,9 +331,9 @@ In checkpoint mode, Vector retries S3 `403` responses. The sidecar holds deletio
 
 ## Publish the image through GitHub and GHCR
 
-After approval to publish, upload the extracted package contents to the GitHub repository root. Include `.github/workflows/`, `.gitignore`, and `infra/.terraform.lock.hcl`. Keep `.env`, kubeconfigs, Terraform state and plans, actual environment inputs, and raw logs in the customer environment. To grant reuse, modification, or redistribution rights for project code, the rights holder chooses a license and adds `LICENSE` at the repository root. [Licensing a GitHub repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
+The repository maintainer publishes each sidecar version once from the GitHub source repository using the workflow below. Keep `.env`, kubeconfigs, Terraform state and plans, actual environment inputs, and raw logs in the customer environment. To grant reuse, modification, or redistribution rights for project code, the rights holder chooses a license and adds `LICENSE` at the repository root. [Licensing a GitHub repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
 
-The source repository maintainer publishes the image once per release. Customers installing the same version use its shared digest in their own Helm inputs. Set each customer's domain, bucket, and region in their installation inputs. Before changing the image or collector settings in a running installation, validate archive reconciliation and the rollout with the existing PVCs. A replacement pod adopts a PVC once the previous pod has verified delivery in its checkpoint.
+Customers installing the same sidecar version use its shared digest in their own Helm inputs. Set each customer's domain, bucket, and region in their installation inputs. Before changing the image or collector settings in a running installation, validate archive reconciliation and the rollout with the existing PVCs. A replacement pod adopts a PVC once the previous pod has verified delivery in its checkpoint.
 
 1. With `.github/workflows/publish-collector-drain.yml` on the default branch, select **Actions → Build and publish collector-drain → Run workflow**. Enter a new version in the form `v1.0.0`. The default `publish=false` builds a `linux/amd64` image and runs the sidecar unit tests inside the container. [Run a GitHub Actions workflow manually](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow)
 2. After image publication is approved, run with `publish=true`. This publishes the built and tested image to `ghcr.io/<repository-owner>/collector-drain:<version>` using the workflow's `GITHUB_TOKEN`. If a package with that name already exists, grant this repository's Actions write access in the package settings. Copy the published `ghcr.io/.../collector-drain@sha256:...` reference from the run **Summary**. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [GitHub package access for Actions](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#ensuring-workflow-access-to-your-package)
@@ -345,6 +360,14 @@ kubectl --context "$DS2_CONTEXT" -n "$DRAIN_NAMESPACE" get pod "$DRAIN_POD" \
 
 ## Local validation results
 
+### Release `v2026.12.21.2`
+
+- Both installer packages passed Helm lint and rendering for Kubernetes 1.36 and 1.37 with manual and automatic certificate settings. The macOS and Linux launchers passed isolated tests through plan review. Windows is a test build pending end-to-end validation on Windows hardware or a VM. [Release validation notes](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.21.2)
+- The HTTPS intake and internal HTTP path returned HTTP 200 and saved all 12 test records unchanged to a local S3 fixture. In a local Kubernetes test, collector TCP 8443 was reachable by a probe with the expected NGINX label in the collector namespace. Probes with an unrelated label or from another namespace were blocked.
+- The local automatic renewal test used RFC2136 and Pebble. The Cloudflare configuration passed a server-side dry run. Live issuance and renewal with the customer's DNS provider remain separate acceptance checks.
+
+### Earlier validation
+
 Integrated-profile validation ran on December 12, 2026 KST on local Kind Kubernetes 1.36.4. Helm lint and rendering, five mock Terraform plans, 26 Python unit tests, and a Kubernetes server-side dry run passed. Two OpenKruise collectors became ready on distinct nodes. The 20Gi Prometheus claim and two 200Gi collector claims bound. Eight synthetic gzip POSTs through NGINX returned HTTP 200. All 24 lines in two `.log.gz` objects in mock S3 matched, with zero missing, duplicate, or changed records. Prometheus scraped both collectors. The local host required a reduced 300MB Vector buffer for this test. Real LKE, customer DNS, and sustained customer traffic validation require separate approval.
 
 Earlier fixed-profile validation ran on December 11, 2026 KST with Helm 3.15.3, kind 0.30.0 running Kubernetes 1.32.8, cert-manager 1.19.6, Reloader Helm chart 2.2.21, and Vector 0.63.0.
@@ -357,7 +380,7 @@ Earlier fixed-profile validation ran on December 11, 2026 KST with Helm 3.15.3, 
 | Certificate renewal and Vector rollout | Forced renewal with `cmctl` and an automatic renewal after moving the scheduled time earlier advanced the local self-signed certificate revision from `1` to `2` to `3`. Both rollouts replaced `aggregator-1` before `aggregator-0`. At least one pod stayed Ready during observation. PVC UIDs and PV names stayed the same, and both pods presented the certificate in the updated TLS Secret after each renewal. |
 | Loopback data path | Eight gzip POSTs returned HTTP 200 in each Vector and mock S3 test for batching by time and by size. Each run archived 24 lines with zero missing, duplicate, or modified records. |
 
-Run the local unit and loopback checks again using the commands below. Choose an `evidence-dir` that does not yet exist.
+Run the local unit and loopback checks again from the source checkout using the commands below. Choose an `evidence-dir` that does not yet exist.
 
 ```sh
 python -m pip install -r tests/requirements.txt
@@ -375,5 +398,12 @@ python tests/local_smoke.py --vector /path/to/vector --evidence-dir /tmp/ds2-cus
 The Terraform tests use a mock provider. The local smoke test requires a host Vector binary matching the chart version and OpenSSL. Verify customer DNS API TXT creation and removal, Let’s Encrypt staging, and public access to the customer NodeBalancer after receiving customer inputs and separate deployment approval.
 
 ## Maintaining the documentation
+
+Build the installer archives from the source checkout with Python 3 and an internet connection.
+
+```sh
+python3 installer/terminal/package.py
+python3 installer/terminal/package.py --windows
+```
 
 Update the Korean and English Word guides together when installer prompts, the shared Helm profile, or archive checksums change. Keep historical test results tied to their tested versions. [English test results](TEST_RESULTS.en.md), [한국어 테스트 결과](TEST_RESULTS.md)
