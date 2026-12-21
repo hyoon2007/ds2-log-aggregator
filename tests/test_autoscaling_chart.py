@@ -68,6 +68,9 @@ class TestAutoscalingChart(unittest.TestCase):
         pod = resources["StatefulSet"]["spec"]["template"]["spec"]
         drain = next(container for container in pod["containers"] if container["name"] == "drain")
         self.assertEqual(drain["args"], ["checkpoint"])
+        env = {entry["name"]: entry.get("value") for entry in drain["env"]}
+        self.assertEqual(env["DS2_MAX_INFLIGHT"], "0")
+        self.assertEqual(env["DS2_INTAKE_BACKLOG"], "128")
         self.assertEqual(pod["initContainers"][0]["args"], ["initialize-checkpoint"])
         self.assertFalse(any(volume["name"] == "archive-reader" for volume in pod["volumes"]))
         pvc_rule = next(rule for rule in resources["Role"]["rules"] if rule["resources"] == ["persistentvolumeclaims"])
@@ -76,6 +79,15 @@ class TestAutoscalingChart(unittest.TestCase):
         vector = yaml.safe_load(resources["ConfigMap"]["data"]["vector.yaml"])
         self.assertEqual(vector["sinks"]["archive"]["retry_strategy"], {"type": "custom", "status_codes": [403]})
         self.assertEqual(vector["sinks"]["metrics"]["address"], "0.0.0.0:9598")
+
+    def test_checkpoint_listener_can_restore_the_previous_limits(self):
+        values = safe_values()
+        values["safeScaleDown"].update(mode="checkpoint", maxInflight=4, intakeBacklog=5)
+        pod = self.resources(values)["StatefulSet"]["spec"]["template"]["spec"]
+        drain = next(container for container in pod["containers"] if container["name"] == "drain")
+        env = {entry["name"]: entry.get("value") for entry in drain["env"]}
+        self.assertEqual(env["DS2_MAX_INFLIGHT"], "4")
+        self.assertEqual(env["DS2_INTAKE_BACKLOG"], "5")
 
     def test_invalid_scale_down_profiles_fail_render(self):
         cases = (

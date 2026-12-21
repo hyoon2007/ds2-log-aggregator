@@ -1,4 +1,7 @@
 {{- if ge (int64 .Values.bufferBytes) (mul .Values.pvcGiB 1073741824) }}{{ fail "bufferBytes must fit within the individual PVC" }}{{ end }}
+{{- if and (eq .Values.ingressProxy.upstreamProtocol "http") (not (and .Values.ingressProxy.enabled .Values.ingressProxy.routeTraffic .Values.safeScaleDown.enabled (eq .Values.safeScaleDown.mode "checkpoint"))) }}
+{{- fail "HTTP collector intake requires checkpoint mode and routing through the HTTPS ingress proxy" }}
+{{- end }}
 {{- if eq .Values.profile "integrated" }}
 {{- if not (and (eq .Values.serviceType "LoadBalancer") .Values.ingressProxy.enabled .Values.ingressProxy.routeTraffic .Values.safeScaleDown.enabled .Values.autoscaling.keda.enabled .Values.autoscaling.keda.scaleDown.enabled (not .Values.autoscaling.allowCollectorColocation)) }}
 {{- fail "integrated requires a public NGINX proxy, dedicated collector nodes and KEDA with safe scale-down" }}

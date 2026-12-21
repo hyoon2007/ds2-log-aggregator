@@ -1,0 +1,5 @@
+# Apply after customer.yaml and set safeScaleDown.image to a build with HTTP intake support.
+ingressProxy:
+  upstreamProtocol: http
+safeScaleDown:
+  image: ""

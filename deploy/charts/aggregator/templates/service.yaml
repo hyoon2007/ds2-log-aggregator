@@ -6,7 +6,11 @@ spec:
   clusterIP: None
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
   ports:
+    {{- if eq .Values.ingressProxy.upstreamProtocol "http" }}
+    - {name: http, port: 8443, targetPort: http, appProtocol: http}
+    {{- else }}
     - {name: https, port: 8443, targetPort: https}
+    {{- end }}
 ---
 apiVersion: v1
 kind: Service

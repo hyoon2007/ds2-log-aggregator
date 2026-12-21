@@ -65,6 +65,8 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "routeTraffic": {"type": "boolean"},
+        "upstreamProtocol": {"enum": ["http", "https"]},
+        "additionalProxyRelease": {"type": "string", "maxLength": 53, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
         "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1},
         "upstream": {
           "type": "object",
@@ -73,6 +75,7 @@
           "properties": {
             "serviceName": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
             "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "protocol": {"enum": ["http", "https"]},
             "adoptConfigMap": {
               "type": "object",
               "additionalProperties": false,
@@ -93,7 +96,7 @@
       },
       "allOf": [
         {"if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
-         "then": {"required": ["upstreamServerName", "upstreamTimeoutSeconds"]}},
+         "then": {"required": ["upstreamTimeoutSeconds"]}},
         {"if": {"properties": {"routeTraffic": {"const": true}}, "required": ["routeTraffic"]},
          "then": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}
       ]
@@ -198,6 +201,9 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "mode": {"enum": ["journal", "checkpoint"]},
+        "maxInflight": {"type": "integer", "minimum": 0},
+        "intakeBacklog": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "vectorMaxRequestBytes": {"type": "integer", "minimum": 0},
         "maxCollectors": {"type": "integer", "minimum": 2, "maximum": 50},
         "image": {"type": "string", "minLength": 1},
         "readerSecret": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}

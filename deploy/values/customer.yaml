@@ -43,3 +43,5 @@ prometheus:
   image: docker.io/prom/prometheus:v3.5.0
   storageGiB: 20
 # Set cloud_firewall_id in connection.local.json to enable automatic attachment.
+# With automatic attachment, set nodePort to a TCP port permitted from the NodeBalancer backends.
+# nodePort: 30443

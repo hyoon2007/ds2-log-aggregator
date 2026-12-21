@@ -29,7 +29,7 @@ class LinodeFixture:
             self.attachments[payload["type"], payload["id"]] = 42
             return {}
         if path == "account":
-            return {"euuid": "account"}
+            return {"euuid": "12345678-9012-4abc-8def123456789012"}
         if path == "networking/firewalls/42":
             return {"id": 42, "status": "enabled"}
         if path == "lke/clusters/1/pools/5":
@@ -48,7 +48,7 @@ class LinodeFixture:
 
 
 class FirewallSyncTests(unittest.TestCase):
-    def reconcile(self, linode, nodes, account="account"):
+    def reconcile(self, linode, nodes, account="12345678-9012-4abc-8def-123456789012"):
         with contextlib.redirect_stdout(io.StringIO()):
             return firewall_sync.reconcile(linode, lambda path: {"items": nodes}, account, 42, 1, 5)
 
@@ -78,7 +78,7 @@ class FirewallSyncTests(unittest.TestCase):
         linode.attachments["linode", 10] = 99
         nodes = [node(10, "10.0.0.10"), node(11, "10.0.0.11"), node(13, "10.0.0.13")]
         with self.assertRaisesRegex(ValueError, "different Linode account"):
-            self.reconcile(linode, nodes, account="other")
+            self.reconcile(linode, nodes, account="12345678-9012-4abc-8def-123456789013")
         self.assertEqual(linode.writes, [])
         self.assertEqual(set(self.reconcile(linode, nodes)), {"worker-11"})
         self.assertEqual(linode.writes, [("linode", 11)])

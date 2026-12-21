@@ -27,6 +27,8 @@ serviceType: LoadBalancer
 ingressProxy:
   enabled: false
   routeTraffic: false
+  # Protocol of the collectors in this release. The client-facing listener uses TLS.
+  upstreamProtocol: https
   upstreamTimeoutSeconds: 10
 nodeBalancerThrottle: 20
 nodeBalancerTags: []
@@ -47,6 +49,12 @@ safeScaleDown:
   enabled: false
   mode: journal
   maxCollectors: 6
+  # Checkpoint mode only. Zero disables the admission cap, while requests are still tracked.
+  maxInflight: 0
+  # Checkpoint mode only. Pending TCP connections on the 8443 intake listener.
+  intakeBacklog: 128
+  # Checkpoint mode only. Zero uses Vector's native request/decompression limit.
+  vectorMaxRequestBytes: 0
 resources:
   requests: {cpu: "500m", memory: "512Mi"}
   limits: {cpu: "2", memory: "2Gi"}

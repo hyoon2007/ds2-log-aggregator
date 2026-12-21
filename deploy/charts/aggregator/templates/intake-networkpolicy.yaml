@@ -1,0 +1,26 @@
+{{- if and .Values.receiverEnabled (eq .Values.ingressProxy.upstreamProtocol "http") }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-intake
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}-ingress
+        {{- with .Values.ingressProxy.additionalProxyRelease }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ . }}-ingress
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 8443}
+    - ports:
+        - {protocol: TCP, port: 9598}
+        - {protocol: TCP, port: 9690}
+{{- end }}

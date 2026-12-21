@@ -1,5 +1,6 @@
 {{- if .Values.receiverEnabled }}
 {{- $checkpoint := eq .Values.safeScaleDown.mode "checkpoint" }}
+{{- $http := eq .Values.ingressProxy.upstreamProtocol "http" }}
 {{- if .Values.safeScaleDown.enabled }}
 apiVersion: apps.kruise.io/v1beta1
 {{- else }}
@@ -139,6 +140,9 @@ spec:
               valueFrom:
                 secretKeyRef: {name: {{ .Values.s3Secret }}, key: secret_key}
             - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
+            {{- if and $checkpoint (gt (int64 .Values.safeScaleDown.vectorMaxRequestBytes) 0) }}
+            - {name: VECTOR_MAX_DECOMPRESSED_SIZE_BYTES, value: {{ .Values.safeScaleDown.vectorMaxRequestBytes | toString | quote }}}
+            {{- end }}
             {{- if .Values.safeScaleDown.enabled }}
             - name: DS2_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
@@ -161,10 +165,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           ports:
-            - {name: https, containerPort: 8443}
+            - {name: {{ ternary "http" "https" $http }}, containerPort: 8443}
             - {name: drain-metrics, containerPort: 9690}
           readinessProbe:
-            httpGet: {path: /ready, port: drain-metrics}
+            httpGet: {path: {{ ternary "/ready-http" "/ready" $http }}, port: drain-metrics}
             periodSeconds: 2
           resources:
             requests: {cpu: 100m, memory: 128Mi}
@@ -172,6 +176,13 @@ spec:
           env:
             - {name: DS2_WORKLOAD, value: {{ .Release.Name | quote }}}
             - {name: DS2_PATH, value: {{ .Values.path | quote }}}
+            {{- if $checkpoint }}
+            - {name: DS2_MAX_INFLIGHT, value: {{ .Values.safeScaleDown.maxInflight | toString | quote }}}
+            - {name: DS2_INTAKE_BACKLOG, value: {{ .Values.safeScaleDown.intakeBacklog | toString | quote }}}
+            {{- end }}
+            {{- if $http }}
+            - {name: DS2_INTAKE_PROTOCOL, value: "http"}
+            {{- end }}
             {{- if not $checkpoint }}
             - {name: DS2_STREAM, value: {{ .Values.stream | quote }}}
             - {name: DS2_S3_BUCKET, value: {{ .Values.bucket | quote }}}
@@ -188,7 +199,9 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           volumeMounts:
             - {name: data, mountPath: /state}
+            {{- if not $http }}
             - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
+            {{- end }}
             - {name: basic, mountPath: /etc/ds2/basic, readOnly: true}
             {{- if not $checkpoint }}
             - {name: archive-reader, mountPath: /etc/ds2/read, readOnly: true}
@@ -202,8 +215,10 @@ spec:
         {{- end }}
         - name: config
           configMap: {name: {{ .Release.Name }}-config}
+        {{- if not $http }}
         - name: tls
           secret: {secretName: {{ .Values.tlsSecret }}, defaultMode: 0440}
+        {{- end }}
         - name: basic
           secret: {secretName: {{ .Values.basicSecret }}, defaultMode: 0440}
         {{- if .Values.safeScaleDown.enabled }}

@@ -1,4 +1,8 @@
 {{- if and .Values.receiverEnabled .Values.ingressProxy.enabled }}
+{{- $protocol := .Values.ingressProxy.upstreamProtocol }}
+{{- with .Values.ingressProxy.upstream }}
+{{- $protocol = default $protocol .protocol }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -7,7 +11,11 @@ spec:
   type: ClusterIP
   selector: {app.kubernetes.io/instance: {{ .Release.Name }}}
   ports:
+    {{- if eq .Values.ingressProxy.upstreamProtocol "http" }}
+    - {name: http, port: 8443, targetPort: http, appProtocol: http}
+    {{- else }}
     - {name: https, port: 8443, targetPort: https}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -75,7 +83,7 @@ spec:
             - {name: config, mountPath: /etc/ds2/nginx, readOnly: true}
             - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}
             - {name: tmp, mountPath: /tmp}
-            {{- if .Values.ingressProxy.upstreamCaConfigMap }}
+          {{- if and (eq $protocol "https") .Values.ingressProxy.upstreamCaConfigMap }}
             - {name: upstream-ca, mountPath: /etc/ds2/upstream-ca, readOnly: true}
             {{- end }}
       volumes:
@@ -89,7 +97,7 @@ spec:
           secret: {secretName: {{ .Values.tlsSecret }}, defaultMode: 0440}
         - name: tmp
           emptyDir: {}
-        {{- if .Values.ingressProxy.upstreamCaConfigMap }}
+        {{- if and (eq $protocol "https") .Values.ingressProxy.upstreamCaConfigMap }}
         - name: upstream-ca
           configMap: {name: {{ .Values.ingressProxy.upstreamCaConfigMap | quote }}}
         {{- end }}

@@ -85,7 +85,7 @@ def post(url, payload, authorization, context=None):
     return dict(sent_at=started.isoformat(), response_at=now().isoformat(), status=status, error=error)
 
 
-def send(run_dir, run_id, values, url, *, context=None, requests=8, records=3, padding=0):
+def send(run_dir, run_id, values, url, *, context=None, requests=8, records=3, padding=0, parallel_requests=8):
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     started = now()
     credentials = os.environ["DS2_USERNAME"] + ":" + os.environ["DS2_PASSWORD"]
@@ -96,14 +96,15 @@ def send(run_dir, run_id, values, url, *, context=None, requests=8, records=3, p
         for n in range(records):
             rid = f"{req}-{n}"
             line = encode(dict(run_id=run_id, record_id=rid, reqTimeSec=str(int(started.timestamp())),
-                               message="합성 DS2 " + "x" * padding))
+                               message="Synthetic DS2 " + "x" * padding))
             expected[rid] = {"request": req, "sha256": digest(line)}
             batch.append(line)
         bodies[req] = b"\n".join(batch) + b"\n"
     ledger = dict(run_id=run_id, started=started.isoformat(), target=identity(values),
                   url=url, expected=expected)
     (run_dir / "expected.json").write_text(json.dumps(ledger))
-    with (run_dir / "responses.jsonl").open("x") as log, concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with (run_dir / "responses.jsonl").open("x") as log, concurrent.futures.ThreadPoolExecutor(
+            max_workers=parallel_requests) as pool:
         futures = {pool.submit(post, url, body, authorization, context): req for req, body in bodies.items()}
         for future in concurrent.futures.as_completed(futures):
             log.write(json.dumps(dict(request=futures[future], **future.result())) + "\n")
@@ -114,7 +115,7 @@ def identity(v):
     return {k: v[k] for k in ("environment", "bucket", "endpoint", "signingRegion", "stream")}
 
 
-def reconcile(run_dir, values, s3, timeout=360, settle=3):
+def reconcile(run_dir, values, s3, timeout=360, settle=3, *, require_merge=True):
     ledger = json.loads((run_dir / "expected.json").read_text())
     if identity(values) != ledger["target"]:
         raise ValueError("environment, bucket, endpoint or stream differs from the sender ledger")
@@ -172,7 +173,7 @@ def reconcile(run_dir, values, s3, timeout=360, settle=3):
                   duplicates={r: n - 1 for r, n in seen.items() if n > 1},
                   mismatched=sorted(mismatch), unexpected=sorted(extra))
     report["passed"] = (report["http_200"] == report["requests"] and not missing and
-                        not (report["duplicates"] or mismatch or extra) and merged)
+                        not (report["duplicates"] or mismatch or extra) and (merged or not require_merge))
     (run_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

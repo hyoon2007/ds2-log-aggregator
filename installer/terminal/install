@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+umask 077
+
+package_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case $(uname -s) in
+  Darwin) platform=darwin; default_base="$HOME/Library/Application Support/DS2 Installer" ;;
+  Linux) platform=linux; default_base="${XDG_DATA_HOME:-$HOME/.local/share}/ds2-installer" ;;
+  *) printf '%s\n' 'Run this installer on macOS or Linux.' >&2; exit 1 ;;
+esac
+case $(uname -m) in
+  arm64|aarch64) processor=arm64 ;;
+  amd64|x86_64) processor=amd64 ;;
+  *) printf '%s\n' 'A 64-bit Intel/AMD or ARM system is required.' >&2; exit 1 ;;
+esac
+
+base=${DS2_INSTALLER_HOME:-$default_base}
+runtime="$base/Runtime/$platform-$processor"
+uv="$package_dir/Bootstrap/$platform-$processor/uv"
+requirements="$package_dir/Source/requirements.lock"
+test -x "$uv" && test -f "$requirements" || { printf '%s\n' 'Extract the entire installer archive, then run ./install.' >&2; exit 1; }
+mkdir -p "$runtime"
+unset UV_CONFIG_FILE UV_INDEX UV_DEFAULT_INDEX UV_INDEX_URL UV_EXTRA_INDEX_URL UV_PYTHON UV_PYTHON_DOWNLOADS UV_PYTHON_INSTALL_MIRROR UV_PYTHON_DOWNLOADS_JSON_URL
+export UV_CACHE_DIR="$runtime/cache" UV_PYTHON_INSTALL_DIR="$runtime/python" UV_NO_CONFIG=1 UV_NO_PROGRESS=1
+venv="$runtime/venv"
+
+if ! test -x "$venv/bin/python" || ! cmp -s "$requirements" "$runtime/installed.lock"; then
+  printf '%s\n' 'Preparing the Python environment. The first run requires a download.'
+  if ! test -x "$venv/bin/python"; then
+    "$uv" --quiet venv --managed-python --python 3.12 "$venv"
+  fi
+  "$uv" --quiet pip sync --require-hashes --only-binary :all: --python "$venv/bin/python" "$requirements"
+  cp "$requirements" "$runtime/installed.lock"
+fi
+
+exec "$venv/bin/python" "$package_dir/Source/terminal.py" --source "$package_dir/Source" --base "$base"

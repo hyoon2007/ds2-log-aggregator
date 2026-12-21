@@ -1,8 +1,8 @@
-# DS2 로그 수집기 Windows 설치
+# DS2 Log Collector installation on Windows
 
-함께 받은 **DS2 로그 수집기 설치 가이드 (Windows)**를 열고 PowerShell에서 진행합니다. Windows용 Terraform, Helm 3, kubectl, Python을 사용합니다.
+Open the accompanying Windows installation guide and follow the steps in PowerShell. Use the native Windows versions of Terraform, Helm 3, kubectl, and Python.
 
-프로젝트 폴더에서 Python 가상 환경을 만든 뒤 설치기의 명령을 확인합니다.
+Extract the Windows ZIP. In PowerShell, open the extracted project directory, create a Python virtual environment, and check the installer commands:
 
 ```powershell
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
@@ -12,12 +12,12 @@ $Python = Join-Path $PWD '.venv\Scripts\python.exe'
 & $Python ./scripts/aggregator --help
 ```
 
-설치 담당자만 접근할 수 있는 폴더에서 `.env`를 사용합니다. `LINODE_TOKEN`을 입력하고 `& $Python ./scripts/aggregator account`를 실행해 설치할 계정의 EUUID를 확인합니다. 버킷 설정에는 `bucket_name`, `endpoint`, `access_key`, `secret_key`를 입력합니다. DS2 인증에는 DS2 목적지와 같은 `DS2_USERNAME`과 `DS2_PASSWORD`를 입력합니다.
+Keep your installation directory and `.env` accessible only to installation administrators. Set `LINODE_TOKEN` and run `& $Python ./scripts/aggregator account` to verify the account and obtain its EUUID. Set `bucket_name`, `endpoint`, `access_key`, and `secret_key` for Object Storage. Set `DS2_USERNAME` and `DS2_PASSWORD` to the same Basic authentication credentials used by the DS2 destination.
 
-설정 파일 작성 후 실행하는 사전 점검은 다음과 같습니다.
+After filling in the configuration files, run preflight:
 
 ```powershell
 & $Python ./scripts/aggregator preflight
 ```
 
-같은 방식으로 `plan`, `apply`, `expose`, `register-secrets`, `deploy`, `verify`, `smoke`를 실행합니다. 각 단계에 필요한 값과 확인 방법은 Windows 설치 가이드에 있습니다.
+Use the same PowerShell command format for `plan`, `apply`, `prepare-kubeconfig`, `expose`, `register-secrets`, `deploy`, `verify`, and `smoke`. Follow the Windows installation guide for the required inputs, the DNS and TLS steps, and the success checks after each command.

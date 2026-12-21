@@ -1,4 +1,5 @@
 {{- define "aggregator.nginxConfig" -}}
+{{- $protocol := default .root.Values.ingressProxy.upstreamProtocol .protocol -}}
 worker_processes 1;
 pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
@@ -24,21 +25,23 @@ http {
     ssl_certificate_key /etc/ds2/tls/tls.key;
     client_max_body_size 0;
     location = {{ .root.Values.path }} {
-      proxy_pass https://{{ .address }};
+      proxy_pass {{ $protocol }}://{{ .address }};
       proxy_http_version 1.1;
       proxy_set_header Connection "";
       proxy_set_header Host $host;
       proxy_set_header Authorization $http_authorization;
       proxy_request_buffering off;
       proxy_next_upstream off;
+      {{- if eq $protocol "https" }}
       proxy_ssl_server_name on;
-      proxy_ssl_name {{ .root.Values.ingressProxy.upstreamServerName }};
+      proxy_ssl_name {{ required "ingressProxy.upstreamServerName is required for an HTTPS upstream" .root.Values.ingressProxy.upstreamServerName }};
       proxy_ssl_verify on;
       proxy_ssl_verify_depth 3;
       {{- if .root.Values.ingressProxy.upstreamCaConfigMap }}
       proxy_ssl_trusted_certificate /etc/ds2/upstream-ca/ca.crt;
       {{- else }}
       proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+      {{- end }}
       {{- end }}
       proxy_connect_timeout 2s;
       proxy_send_timeout {{ .root.Values.ingressProxy.upstreamTimeoutSeconds }}s;
@@ -55,7 +58,7 @@ http {
 {{- define "aggregator.nginxUpstreamConfig" -}}
 {{- $upstream := .Values.ingressProxy.upstream -}}
 {{- $address := printf "%s.%s.svc.cluster.local:%d" $upstream.serviceName .Release.Namespace (int $upstream.port) -}}
-{{- include "aggregator.nginxConfig" (dict "root" . "address" $address) -}}
+{{- include "aggregator.nginxConfig" (dict "root" . "address" $address "protocol" $upstream.protocol) -}}
 {{- end -}}
 
 {{- define "aggregator.ingressConfigName" -}}

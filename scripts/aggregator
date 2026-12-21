@@ -30,6 +30,7 @@ CHART = ROOT / "deploy/charts/aggregator"
 DEFAULT_RELEASE = "aggregator"
 PROFILE_ANNOTATION = "ds2.aggregator.io/profile"
 FIREWALL_ANNOTATION = "service.beta.kubernetes.io/linode-loadbalancer-firewall-id"
+NODEBALANCER_BACKEND_IPV4 = ipaddress.ip_network("192.168.255.0/24")
 LETS_ENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
 COMMANDS = (
     "account", "apply", "bootstrap", "deploy", "expose", "lookup", "plan", "preflight",
@@ -46,6 +47,26 @@ LINODE_SIGNING_REGION = "us-east-1"
 def check(condition, msg):
     if not condition:
         raise ValueError(msg)
+
+
+def allows_nodebalancer_port(rules, port):
+    remaining = set(NODEBALANCER_BACKEND_IPV4.hosts())
+    for rule in rules:
+        if rule["protocol"] not in ("TCP", "6", "ALL"):
+            continue
+        ports = rule.get("ports")
+        if ports:
+            ranges = (part.split("-", 1) for part in ports.split(","))
+            if not any(int(bounds[0]) <= port <= int(bounds[-1]) for bounds in ranges):
+                continue
+        sources = [ipaddress.ip_network(cidr, strict=False) for cidr in rule["addresses"].get("ipv4", [])]
+        matched = {address for address in remaining if any(address in source for source in sources)}
+        if matched and rule["action"] != "ACCEPT":
+            return False
+        remaining.difference_update(matched)
+        if not remaining:
+            return True
+    return False
 
 
 def run(argv, **kwargs):
@@ -248,9 +269,10 @@ class Environment:
         options = ["-f", str(self.values_file)]
         if self.cloud_firewall_id and self.firewall_pool:
             cluster_id, pool_id = self.firewall_pool
+            account = uuid.UUID(self.target["account_euuid"])
             options += ["--set", (f"firewallSync.id={self.cloud_firewall_id},firewallSync.clusterId={cluster_id},"
                                   f"firewallSync.poolId={pool_id}"),
-                        "--set-string", f"firewallSync.account={self.target['account_euuid'].lower()}",
+                        "--set-string", f"firewallSync.account={account}",
                         "--set-string", r"nodeSelector.node\.kubernetes\.io/instance-type=" + self.target["worker_type"]]
         if self.storage_from_env:
             for key in ("bucket", "endpoint", "signingRegion"):
@@ -265,6 +287,11 @@ class Environment:
         return options
 
     def preflight(self):
+        if self.cloud_firewall_id:
+            node_port = self.values.get("nodePort")
+            values_path = self.values_file.relative_to(ROOT).as_posix()
+            check(type(node_port) is int and 30000 <= node_port <= 32767,
+                  f"set nodePort to an integer from 30000 to 32767 in {values_path} when cloud_firewall_id is set")
         t = self.target
         check(api("account")["euuid"].lower() == t["account_euuid"].lower(), "wrong Linode account")
         if self.storage_from_env:
@@ -279,7 +306,10 @@ class Environment:
                   "use a separate limited LINODE_FIREWALL_TOKEN for automatic firewall attachment")
             account = api("account", token_name="LINODE_FIREWALL_TOKEN")["euuid"]
             check(account.lower() == t["account_euuid"].lower(), "firewall token belongs to a different Linode account")
-            self.check_firewall(self.cloud_firewall_id)
+            rules = self.check_firewall(self.cloud_firewall_id)
+            check(allows_nodebalancer_port(rules, node_port),
+                  f"firewall {self.cloud_firewall_id} does not allow TCP {node_port} from NodeBalancer backends "
+                  f"({NODEBALANCER_BACKEND_IPV4}); set nodePort in {values_path} to an allowed port")
         elif self.conn.get("nodebalancer_firewall_manual_id") is not None:
             firewall_id = self.conn["nodebalancer_firewall_manual_id"]
             check(type(firewall_id) is int and firewall_id > 0 and not self.values.get("nodeBalancerFirewallId")
@@ -329,6 +359,7 @@ class Environment:
                           and rule["protocol"] == "ICMP" and not rule.get("ports")
                           and {str(source) for source in sources} == {"0.0.0.0/0", "::/0"},
                           "firewall has an inbound rule accepting all IPv4 or IPv6 sources")
+        return rules["inbound"]
 
     def bucket(self):
         t = self.target
@@ -362,7 +393,7 @@ class Environment:
         run(self.tf + ["init", "-input=false", "-reconfigure", "-lockfile=readonly"] +
             [f"-backend-config={k}={v}" for k, v in args.items()])
 
-    def plan(self):
+    def plan(self, *, emit_path=True):
         self.init()
         run(self.tf + ["validate"])
         path = self.work / f"aggregator-{uuid.uuid4().hex}.tfplan"
@@ -374,7 +405,9 @@ class Environment:
             run(self.tf + ["plan", "-input=false", "-lock-timeout=30s", f"-var-file={varfile}", f"-out={path}"])
         stamp = self.stamp(path)
         path.with_suffix(".receipt.json").write_text(json.dumps(stamp))
-        print(path)
+        if emit_path:
+            print(path)
+        return path
 
     def stamp(self, path):
         state = str(self.state_path) if self.backend == "local" else self.conn["state_url"]
@@ -491,8 +524,8 @@ class Environment:
         config["current-context"] = name
         return config
 
-    def prepare_kubeconfig(self, source=None):
-        check(source is not None or self.target.get("existing_cluster_id") is None,
+    def prepare_kubeconfig(self, source=None, *, download_existing=False):
+        check(source is not None or self.target.get("existing_cluster_id") is None or download_existing,
               "pass --source with the kubeconfig provided by the administrator for the existing LKE cluster")
         path = self.kubeconfig_path
         check(path.parent.resolve() == self.work.resolve() and not path.is_symlink(),
@@ -876,7 +909,9 @@ class Environment:
         upstream = self.ingress_proxy["upstream"]
         name = upstream["serviceName"]
         spec = self.kubejson("svc", name)["spec"]
-        check(spec["type"] == "ClusterIP" and any(item["port"] == upstream["port"] for item in spec["ports"]),
+        protocol = upstream.get("protocol", self.ingress_proxy["upstreamProtocol"])
+        check(spec["type"] == "ClusterIP" and any(item["port"] == upstream["port"] and
+              item.get("appProtocol", protocol) == protocol for item in spec["ports"]),
               "configured NGINX upstream must be a ClusterIP Service listening on the configured port")
         pods = self.ready_endpoints(name)
         minimum = self.values["autoscaling"]["keda"]["minReplicas"] if self.integrated else 2
@@ -884,6 +919,10 @@ class Environment:
         return pods
 
     def verify(self, dns=True, wait_for_scaler=False):
+        if self.cloud_firewall_id and self.firewall_pool is None:
+            cluster_id = self.kubernetes_context()
+            pools = api_all(f"lke/clusters/{cluster_id}/pools")
+            self.select_firewall_pool(cluster_id, pools, self.kubejson("nodes")["items"])
         pods = {f"{self.release}-0", f"{self.release}-1"}
         args = [self.release, str(CHART), *self.chart_options(), "--set", "receiverEnabled=true",
                 "--kube-version", self.target["kubernetes_version"]]
@@ -916,19 +955,23 @@ class Environment:
             check(deployed["spec"]["replicas"] == deployed["status"].get("readyReplicas") == 2,
                   "expected two ready ingress proxy replicas")
             upstream = self.ingress_proxy.get("upstream")
+            volumes = deployed["spec"]["template"]["spec"]["volumes"]
+            config_name = next(volume["configMap"]["name"] for volume in volumes if volume["name"] == "config")
+            config = self.kubejson("configmap", config_name)["data"]["nginx.conf"]
+            protocol = self.ingress_proxy["upstreamProtocol"]
             if upstream:
                 upstream_pods = self.ready_ingress_upstream()
-                volumes = deployed["spec"]["template"]["spec"]["volumes"]
-                config_name = next(volume["configMap"]["name"] for volume in volumes if volume["name"] == "config")
-                config = self.kubejson("configmap", config_name)["data"]["nginx.conf"]
                 host = f"{upstream['serviceName']}.{self.conn['namespace']}.svc.cluster.local"
-                check(f"proxy_pass https://{host}:{upstream['port']};" in config,
-                      "live NGINX config differs from the configured upstream")
+                protocol = upstream.get("protocol", protocol)
+                address = f"{host}:{upstream['port']}"
                 if self.ingress_proxy["routeTraffic"]:
                     pods = upstream_pods
             else:
+                address = f"{self.release}-vector:8443"
                 check(self.ready_endpoints(self.release + "-vector") == pods,
                       "collector endpoints differ from the Vector Service")
+            check(f"proxy_pass {protocol}://{address};" in config,
+                  "live NGINX config differs from the configured upstream")
         if self.ingress_proxy["routeTraffic"]:
             public = self.ready_endpoints(self.release)
             check(len(public) == 2 and all(name and name.startswith(proxy + "-") for name in public),

@@ -532,6 +532,49 @@ class EnvironmentTests(unittest.TestCase):
         with patch.object(commands, "api_all", side_effect=[[nodebalancer], [{"id": 42}]]):
             env.verify_nodebalancer_firewall(service)
 
+    def test_automatic_firewall_requires_an_explicit_nodeport_before_api_calls(self):
+        env = self.customer()
+        env.cloud_firewall_id = 42
+        for node_port in (None, "30443", 443):
+            env.values["nodePort"] = node_port
+            with self.subTest(node_port=node_port), patch.object(commands, "api") as api:
+                with self.assertRaisesRegex(ValueError, r"set nodePort.*deploy/values/customer\.local\.yaml"):
+                    env.preflight()
+                api.assert_not_called()
+
+    def test_automatic_firewall_preflight_checks_nodeport_sources_and_rule_order(self):
+        env = self.customer()
+        env.cloud_firewall_id = 42
+        os.environ.update(LINODE_TOKEN="install-token", LINODE_FIREWALL_TOKEN="firewall-token")
+        allowed = {"action": "ACCEPT", "protocol": "TCP", "ports": "30443", "addresses": {"ipv4": ["192.168.255.0/24"]}}
+        public_https = dict(allowed, ports="443", addresses={"ipv4": ["203.0.113.0/24"]})
+        deny = dict(allowed, action="DROP", protocol="ALL", ports=None, addresses={"ipv4": ["192.168.255.0/25"]})
+        left = dict(allowed, protocol="6", ports="443, 30440-30445", addresses={"ipv4": ["192.168.255.0/25"]})
+        right = dict(allowed, addresses={"ipv4": ["192.168.255.128/25"]})
+        cases = (
+            ("automatically assigned port", 32266, [public_https, allowed], False),
+            ("allowed from another source", 30443, [dict(allowed, addresses=public_https["addresses"])], False),
+            ("UDP only", 30443, [dict(allowed, protocol="UDP")], False),
+            ("earlier rule drops part of the backend range", 30443, [deny, allowed], False),
+            ("explicit allow takes precedence", 30443, [allowed, deny], True),
+            ("port range and combined source coverage", 30443, [left, right], True),
+        )
+        for name, node_port, inbound, accepted in cases:
+            env.values["nodePort"] = node_port
+            responses = {"account": {"euuid": env.target["account_euuid"]},
+                         "networking/firewalls/42": {"status": "enabled"},
+                         "networking/firewalls/42/rules": {"inbound_policy": "DROP", "inbound": inbound},
+                         "regions/test": {"id": "test", "capabilities": ["Kubernetes", "Object Storage"]}}
+            with self.subTest(name=name), patch.object(commands, "api", side_effect=lambda path, **_: responses[path]), \
+                 patch.object(commands, "run") as run:
+                if accepted:
+                    env.preflight()
+                    run.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, f"firewall 42 does not allow TCP {node_port}"):
+                        env.preflight()
+                    run.assert_not_called()
+
     def test_automatic_nodebalancer_firewall_uses_api_after_ip_allocation(self):
         env = self.customer()
         env.cloud_firewall_id = 42
@@ -552,16 +595,37 @@ class EnvironmentTests(unittest.TestCase):
         env = self.customer()
         env.cloud_firewall_id = 42
         env.target["worker_type"] = "g6-standard-4"
+        env.target["account_euuid"] = "12345678-9012-4abc-8def123456789012"
         pool = {"id": 93, "type": "g6-standard-4", "nodes": [{"instance_id": 11}, {"instance_id": 12}]}
         nodes = [{"metadata": {"labels": {"kubernetes.io/arch": "amd64",
                                          "node.kubernetes.io/instance-type": "g6-standard-4"}},
                   "spec": {"providerID": f"linode://{i}"}} for i in (11, 12)]
         env.select_firewall_pool(90, [pool], nodes)
         self.assertIn("firewallSync.id=42,firewallSync.clusterId=90,firewallSync.poolId=93", env.chart_options())
+        self.assertIn("firewallSync.account=12345678-9012-4abc-8def-123456789012", env.chart_options())
         self.assertFalse(any("nodeBalancerFirewallId" in arg for arg in env.chart_options()))
         pool["nodes"].pop()
         with self.assertRaisesRegex(ValueError, "must select a single LKE pool"):
             env.select_firewall_pool(90, [pool], nodes)
+
+    def test_verify_selects_firewall_pool_in_fresh_environment(self):
+        env = self.customer()
+        env.cloud_firewall_id = 42
+        env.target["worker_type"] = "g6-standard-4"
+        pool = {"id": 93, "type": "g6-standard-4", "nodes": [{"instance_id": 11}]}
+        node = {"metadata": {"labels": {"kubernetes.io/arch": "amd64",
+                                        "node.kubernetes.io/instance-type": "g6-standard-4"}},
+                "spec": {"providerID": "linode://11"}}
+        with patch.object(env, "kubernetes_context", return_value=90), \
+             patch.object(commands, "api_all", return_value=iter([pool])) as pools, \
+             patch.object(env, "kubejson", side_effect=[{"items": [node]}, {"data": {"live": "config"}}]), \
+             patch.object(commands, "get", return_value="data: {}") as template:
+            with self.assertRaisesRegex(ValueError, "live Vector config differs"):
+                env.verify()
+        pools.assert_called_once_with("lke/clusters/90/pools")
+        self.assertEqual(env.firewall_pool, (90, 93))
+        self.assertIn("firewallSync.id=42,firewallSync.clusterId=90,firewallSync.poolId=93",
+                      template.call_args.args[0])
 
     def test_foreign_context(self):
         env = commands.Environment("validation")

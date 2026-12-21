@@ -1,0 +1,19 @@
+{
+  "cluster_mode": "new",
+  "existing_id": "",
+  "region": "jp-osa",
+  "cluster_label": "ds2-collector",
+  "version": "1.37",
+  "namespace": "ds2-collector",
+  "worker_type": "g6-standard-4",
+  "admin_cidrs": "192.0.2.1/32",
+  "pool_label_key": "",
+  "pool_label_value": "",
+  "bucket_mode": "existing",
+  "bucket": "ds2-logs",
+  "endpoint": "jp-osa-1.linodeobjects.com",
+  "host": "logs.example.invalid",
+  "firewall_id": "",
+  "node_port": "",
+  "public_icmp_rule": ""
+}

@@ -102,6 +102,50 @@ class ProxyTemplates(unittest.TestCase):
             with self.subTest(settings=settings):
                 self.assertNotEqual(render(*PROXY, *settings).returncode, 0)
 
+    def test_checkpoint_http_keeps_the_public_https_service_and_limits_backend_access(self):
+        common = (*PROXY, "--set", "serviceType=ClusterIP,ingressProxy.routeTraffic=true,"
+                  "safeScaleDown.enabled=true,safeScaleDown.mode=checkpoint,"
+                  "safeScaleDown.image=registry.example.test/collector-drain:validation")
+        https = documents(*common)
+        http = documents(*common, "--set", "ingressProxy.upstreamProtocol=http,ingressProxy.additionalProxyRelease=public")
+        self.assertEqual(http[("Service", "aggregator")], https[("Service", "aggregator")])
+        nginx = http[("ConfigMap", "aggregator-ingress")]["data"]["nginx.conf"]
+        self.assertIn("listen 8443 ssl;", nginx)
+        self.assertIn("proxy_pass http://aggregator-vector:8443;", nginx)
+        self.assertNotIn("proxy_ssl_", nginx)
+        vector = http[("Service", "aggregator-vector")]["spec"]
+        self.assertEqual(vector["type"], "ClusterIP")
+        self.assertEqual(vector["ports"][0], {"name": "http", "port": 8443, "targetPort": "http", "appProtocol": "http"})
+        sts = http[("StatefulSet", "aggregator")]["spec"]
+        drain = next(c for c in sts["template"]["spec"]["containers"] if c["name"] == "drain")
+        env = {item["name"]: item.get("value") for item in drain["env"]}
+        self.assertEqual((env["DS2_INTAKE_PROTOCOL"], env["DS2_MAX_INFLIGHT"], env["DS2_INTAKE_BACKLOG"]),
+                         ("http", "0", "128"))
+        self.assertEqual(drain["readinessProbe"]["httpGet"]["path"], "/ready-http")
+        self.assertNotIn("tls", {mount["name"] for mount in drain["volumeMounts"]})
+        policy = http[("NetworkPolicy", "aggregator-intake")]["spec"]
+        rule = policy["ingress"][0]
+        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8443}])
+        self.assertEqual([item["podSelector"]["matchLabels"]["app.kubernetes.io/instance"] for item in rule["from"]],
+                         ["aggregator-ingress", "public-ingress"])
+
+    def test_proxy_can_point_to_a_separate_http_release_while_its_collector_keeps_tls(self):
+        settings = (*PROXY,"--set","ingressProxy.routeTraffic=true")
+        original = documents(*settings)
+        updated = documents(*settings,"--set","ingressProxy.upstream.serviceName=stream-collectors,"
+                            "ingressProxy.upstream.port=8443,ingressProxy.upstream.protocol=http")
+        for key in (("Service", "aggregator"), ("StatefulSet", "aggregator")):
+            self.assertEqual(original[key],updated[key])
+        deployment = updated[("Deployment","aggregator-ingress")]["spec"]["template"]["spec"]
+        config_name = next(v["configMap"]["name"] for v in deployment["volumes"] if v["name"] == "config")
+        nginx = updated[("ConfigMap",config_name)]["data"]["nginx.conf"]
+        self.assertIn("proxy_pass http://stream-collectors.default.svc.cluster.local:8443;", nginx)
+
+    def test_http_intake_cannot_replace_a_direct_tls_listener(self):
+        result = render(*PROXY,"--set","ingressProxy.upstreamProtocol=http")
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn("HTTP collector intake requires checkpoint mode and routing through the HTTPS ingress proxy",result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

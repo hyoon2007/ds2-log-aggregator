@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 
 POLL_INTERVAL = 15
@@ -64,7 +65,7 @@ def protect_worker(linode, firewall, cluster, instance):
 
 
 def reconcile(linode, kube, account, firewall, cluster, pool):
-    if linode("account")["euuid"].lower() != account:
+    if UUID(linode("account")["euuid"]) != UUID(account):
         raise ValueError("firewall token belongs to a different Linode account")
     approved = linode(f"networking/firewalls/{firewall}")
     if approved["id"] != firewall or approved["status"] != "enabled":

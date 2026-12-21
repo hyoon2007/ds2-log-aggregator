@@ -1,0 +1,5 @@
+# Runtime versions validated together for Python 3.12 on macOS and Linux.
+acme==5.12.1
+boto3==1.45.3
+dnspython==2.9.2
+PyYAML==6.0.5
