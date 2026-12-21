@@ -256,6 +256,7 @@
           "properties": {
             "email": {"type": "string", "pattern": "^[^@\\s]+@[^@\\s]+$"},
             "accountKeySecretName": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+            "dnsZone": {"type": "string", "pattern": "^[a-z0-9][-a-z0-9.]*[a-z0-9]$"},
             "dns01": {"type": "object", "minProperties": 1}
           }
         }

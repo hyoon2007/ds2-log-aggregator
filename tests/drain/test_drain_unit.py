@@ -36,7 +36,8 @@ class Safety(unittest.TestCase):
                 version = root / revision
                 version.mkdir()
                 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                                "-days", "1", "-subj", "/CN=localhost", "-keyout", version / "tls.key",
+                                "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                                "-keyout", version / "tls.key",
                                 "-out", version / "tls.crt"], check=True, capture_output=True)
             (root / "current").symlink_to("first")
             logger = logging.getLogger(__name__)
@@ -44,9 +45,8 @@ class Safety(unittest.TestCase):
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    client = ssl.create_default_context(cafile=str(root / "first/tls.crt"))
-                    client.load_verify_locations(cafile=str(root / "second/tls.crt"))
                     for revision in ("first", "second"):
+                        client = ssl.create_default_context(cafile=str(root / revision / "tls.crt"))
                         (root / "next").symlink_to(revision)
                         (root / "next").replace(root / "current")
                         with socket.create_connection(server.server_address, timeout=2) as connection:

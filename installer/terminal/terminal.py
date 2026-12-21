@@ -1,7 +1,7 @@
-"""Interactive terminal entry point for macOS and Linux."""
+"""Interactive terminal entry point for macOS, Linux, and Windows."""
 
 import argparse
-import fcntl
+import errno
 from getpass import getpass
 import os
 from pathlib import Path
@@ -14,7 +14,24 @@ import certifi
 from acme.errors import Error as AcmeError
 
 from certificates import NewCertificateRequestRequired
-from installation_workflow import Installation, inventory, project_path
+from installation_workflow import Installation, inventory, project_path, read_linode
+
+
+def lock_installation(lock):
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            if error.errno != errno.EACCES:
+                raise
+            raise BlockingIOError(errno.EACCES, "This installation is already running") from error
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def ask(label, default=None, *, required=True, secret=False):
@@ -50,9 +67,10 @@ def confirm(question, accept_default=False):
         print("Enter y or n.")
 
 
-def choose_item(items, title, label):
+def choose_item(items, title, label, search_prompt="Search by name or code"):
     if len(items) > 15:
-        search = ask("Search by name or code", required=False).casefold()
+        print(f"\n{title}")
+        search = ask(search_prompt, required=False).casefold()
         items = [item for item in items if search in label(item).casefold()]
     options = [label(item) for item in items[:15]] + ["Enter manually"]
     selection = choose(title, options)
@@ -63,14 +81,87 @@ def read_kubeconfig():
     entered = ask("Paste the kubeconfig path or drag the file into this terminal")
     path = Path(entered).expanduser()
     if not path.is_file():
-        try:
-            unescaped, = shlex.split(entered)
-            path = Path(unescaped).expanduser()
-        except ValueError:
-            pass
+        if os.name == "nt":
+            candidate = entered.removeprefix("& ").strip()
+            if len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in ('"', "'"):
+                quote, candidate = candidate[0], candidate[1:-1]
+                if quote == "'":
+                    candidate = candidate.replace("''", "'")
+            path = Path(candidate).expanduser()
+        else:
+            try:
+                unescaped, = shlex.split(entered)
+                path = Path(unescaped).expanduser()
+            except ValueError:
+                pass
     if not path.is_file() or path.stat().st_size > 262144:
         raise ValueError("Choose a readable kubeconfig file.")
     return path.read_text(encoding="utf-8-sig")
+
+
+def read_firewall_rules(token, firewall_id):
+    if not firewall_id.isascii() or not firewall_id.isdigit() or int(firewall_id) <= 0:
+        raise ValueError("Enter the numeric Cloud Firewall ID.")
+    try:
+        return read_linode(token, f"networking/firewalls/{firewall_id}/rules")["inbound"]
+    except HTTPError as error:
+        if error.code in (401, 403, 404):
+            raise ValueError(f"Unable to read firewall {firewall_id}. Check the ID and Firewalls Read Only access on the installation token.") from error
+        raise
+
+
+def review_public_inbound_rules(setup, firewall_id, rules):
+    public = setup.commands["public_inbound_rules"](rules)
+    if not public:
+        return []
+    print(f"\nFirewall {firewall_id}: inbound rules allowing all IPv4 or IPv6 sources")
+    describe = setup.commands["describe_firewall_rule"]
+    for rule in public:
+        print(f"  {describe(rule)}")
+    eligible = setup.commands["public_icmp_candidates"](public)
+    blocked = [describe(rule) for rule in public if rule.get("label") not in eligible]
+    if blocked:
+        raise ValueError("Only approved ICMP rules with unique names can remain open to all sources. "
+                         "Restrict the sources of these rules in Cloud Manager and retry:\n"
+                         + "\n".join(f"  {details}" for details in blocked))
+    return [rule["label"] for rule in public if confirm(f"Approve public ICMP rule {rule['label']}?")]
+
+
+def choose_worker_node_port(setup, firewall_id, rules, default):
+    print("Your existing firewall must allow TCP from the NodeBalancer backend network (192.168.255.0/24) to this port on the workers.")
+    while True:
+        entered = ask("Worker TCP port allowed from the NodeBalancer", default)
+        if not entered.isascii() or not entered.isdigit() or not 30000 <= int(entered) <= 32767:
+            print("Enter a TCP port from 30000 to 32767.")
+        elif setup.commands["allows_nodebalancer_port"](rules, int(entered)):
+            return entered
+        else:
+            print(f"Firewall {firewall_id} does not allow TCP {entered} from 192.168.255.0/24. Enter a port allowed by this firewall.")
+
+
+def choose_certificate(old, saved):
+    mode = choose("HTTPS certificate", ["Manual DNS-01", "Automatic DNS-01 with cert-manager"],
+                  2 if old.get("certificate_mode") == "automatic" else 1)
+    if mode == 0:
+        return {"certificate_mode": "manual"}
+    print("Configure Cloudflare directly, or use an existing DNS-01 issuer for another supported DNS provider.")
+    provider = choose("DNS-01 provider setup", ["Use an existing DNS-01 Issuer or ClusterIssuer", "Configure Cloudflare DNS"],
+                      2 if old.get("dns_provider") == "cloudflare" else 1)
+    options = {"certificate_mode": "automatic"}
+    if provider == 0:
+        kind = choose("Existing DNS-01 issuer type", ["Issuer", "ClusterIssuer"],
+                      2 if old.get("dns_issuer_kind") == "ClusterIssuer" else 1)
+        options.update(dns_provider="existing", dns_issuer_kind=("Issuer", "ClusterIssuer")[kind],
+                       dns_issuer_name=ask("Existing DNS-01 issuer name", old.get("dns_issuer_name") or None))
+    else:
+        options.update(dns_provider="cloudflare", dns_zone=ask("Cloudflare DNS zone", old.get("dns_zone") or None),
+                       acme_email=ask("Let's Encrypt contact email", old.get("acme_email") or None))
+        if confirm("Use an existing Kubernetes Secret for the Cloudflare API token?", bool(old.get("dns_secret_name"))):
+            options.update(dns_secret_name=ask("Cloudflare API token Secret name", old.get("dns_secret_name") or None),
+                           dns_secret_key=ask("Cloudflare API token Secret key", old.get("dns_secret_key") or "api-token"))
+        else:
+            options["DNS_API_TOKEN"] = ask("Cloudflare DNS API token", saved.get("DNS_API_TOKEN"), secret=True)
+    return options
 
 
 def fill_settings(setup):
@@ -104,11 +195,15 @@ def fill_settings(setup):
             settings["pool_label_key"] = ask("Node pool label key", old.get("pool_label_key"))
             settings["pool_label_value"] = ask("Node pool label value", old.get("pool_label_value"))
     else:
-        location = choose_item(accounts["regions"], "LKE region", lambda item: f"{item['label']} ({item['id']})")
+        location = choose_item(accounts["regions"], "LKE region", lambda item: f"{item['label']} ({item['id']})",
+                               "Search LKE regions by name or code (for example, jp-osa)")
         settings.update(region=location["id"] if location else ask("LKE region ID", old.get("region")),
                         cluster_label=ask("New LKE cluster name", old.get("cluster_label", "ds2-collector")),
-                        version=("1.37", "1.36")[choose("Kubernetes version", ["1.37", "1.36"], 2 if old.get("version") == "1.36" else 1)],
-                        admin_cidrs=ask("Administrator public IPv4 CIDRs (comma-separated)", old.get("admin_cidrs")))
+                        version=("1.37", "1.36")[choose("Kubernetes version", ["1.37", "1.36"], 2 if old.get("version") == "1.36" else 1)])
+        print("Control Plane ACL limits Kubernetes API access to the administrator IP ranges you enter.")
+        settings["control_plane_acl_enabled"] = confirm("Enable Control Plane ACL?", old.get("control_plane_acl_enabled", True))
+        if settings["control_plane_acl_enabled"]:
+            settings["admin_cidrs"] = ask("Administrator public IPv4 CIDRs (comma-separated)", old.get("admin_cidrs") or None)
     settings.update(worker_type=ask("Worker plan code", old.get("worker_type", "g6-standard-4")),
                     namespace=ask("Kubernetes namespace", old.get("namespace", "ds2-collector")))
     settings["bucket_mode"] = ("existing", "new")[choose("Object Storage", ["Use an existing bucket", "Create a new bucket"],
@@ -128,11 +223,15 @@ def fill_settings(setup):
     settings.update(host=ask("Log intake domain (for example, logs.example.com)", old.get("host")),
                     DS2_USERNAME=ask("DS2 username", saved.get("DS2_USERNAME")),
                     DS2_PASSWORD=ask("DS2 password", saved.get("DS2_PASSWORD"), secret=True))
+    settings.update(choose_certificate(old, saved))
     if confirm("Attach an approved existing Cloud Firewall?", bool(old.get("firewall_id"))):
-        settings.update(firewall_id=ask("Cloud Firewall ID", old.get("firewall_id")),
-                        node_port=ask("Worker TCP port allowed from the NodeBalancer", old.get("node_port")),
-                        LINODE_FIREWALL_TOKEN=ask("Dedicated firewall attachment token", saved.get("LINODE_FIREWALL_TOKEN"), secret=True),
-                        public_icmp_rule=ask("Approved ICMP exception rule name (press Enter to skip)", old.get("public_icmp_rule"), required=False))
+        firewall_id = ask("Cloud Firewall ID", old.get("firewall_id") or None)
+        rules = read_firewall_rules(token, firewall_id)
+        settings["public_icmp_rules"] = review_public_inbound_rules(setup, firewall_id, rules)
+        settings["firewall_id"] = firewall_id
+        settings["node_port"] = choose_worker_node_port(setup, firewall_id, rules, old.get("node_port") or "30443")
+        print("Create a separate Linode API token in this account. Grant Account, LKE, and Linodes Read Only and Firewalls Read/Write.")
+        settings["LINODE_FIREWALL_TOKEN"] = ask("Linode API token for firewall management", saved.get("LINODE_FIREWALL_TOKEN"), secret=True)
     setup.save(settings)
 
 
@@ -164,9 +263,15 @@ def show_report(setup):
     missing = len(report["approved_missing"]) + len(report["unapproved_missing"])
     print(f"Missing: {missing}, duplicate: {sum(report['duplicates'].values())}, changed: {len(report['mismatched'])}")
     print(f"Verification report: {setup.state['report_path']}")
+    certificate = setup.state.get("certificate_status") or {}
+    if certificate.get("notAfter"):
+        print(f"Certificate expiry at verification: {certificate['notAfter']}")
+    if certificate.get("renewalTime"):
+        print(f"Scheduled certificate renewal at verification: {certificate['renewalTime']}")
 
 
 def guide(setup):
+    resumed_completed = setup.state["step"] == "done"
     while True:
         step = setup.state["step"]
         if step == "inputs":
@@ -178,6 +283,8 @@ def guide(setup):
         elif step == "approve":
             account = setup.state["account"]
             print(f"\nInstallation plan for {account.get('company') or account['euuid']}")
+            mode = "Automatic DNS-01 with cert-manager" if setup.settings.get("certificate_mode") == "automatic" else "Manual DNS-01"
+            print(f"  HTTPS certificate: {mode}")
             for item in setup.state["resources"]:
                 actions = ", ".join({"create": "Create", "update": "Update", "read": "Read"}.get(item, item) for item in item["actions"])
                 print(f"  {actions}: {item['name']}")
@@ -237,13 +344,18 @@ def guide(setup):
         elif step == "done":
             show_report(setup)
             print(f"\nInstallation and verification complete. DS2 destination: https://{setup.settings['host']}/ds2")
+            if resumed_completed and setup.settings.get("certificate_mode", "manual") == "manual" and confirm("Renew the manual HTTPS certificate?"):
+                resumed_completed = False
+                setup.begin_manual_renewal()
+                continue
             return
         else:
             setup.advance()
 
 
 def main():
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
@@ -264,10 +376,11 @@ def main():
         name = known[index] if index < len(known) else ask("Installation name (lowercase letters, digits, and hyphens)", "ds2-collector")
         root = project_path(projects, name)
     private = root / ".runtime"
+    root.mkdir(mode=0o700, exist_ok=True)
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (private / "terminal.lock").open("w") as lock:
+    with (private / "terminal.lock").open("a+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_installation(lock)
         except BlockingIOError:
             print("This installation is running in another terminal.", file=sys.stderr)
             return 1

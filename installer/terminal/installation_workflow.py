@@ -18,12 +18,15 @@ from urllib.request import Request, urlopen
 import uuid
 
 from certificates import CertificateOrder
+import managed_tls
 from toolchain import KUBECTL, tools
 import yaml
 
 
-ENV_FIELDS = ("LINODE_TOKEN", "LINODE_FIREWALL_TOKEN", "DS2_USERNAME", "DS2_PASSWORD", "access_key", "secret_key")
+ENV_FIELDS = ("LINODE_TOKEN", "LINODE_FIREWALL_TOKEN", "DS2_USERNAME", "DS2_PASSWORD", "access_key", "secret_key", "DNS_API_TOKEN")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?")
+DNS_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+KUBE_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?")
 
 
 def expect(condition, reason):
@@ -64,17 +67,19 @@ def address_published(record):
     return {answer[4][0] for answer in answers} == {record["value"]}
 
 
-def inventory(token):
+def read_linode(token, path):
     expect(re.fullmatch(r"[A-Za-z0-9._-]+", token), "Check the Linode API token.")
-    def fetch(path):
-        request = Request(f"https://api.linode.com/v4/{path}", headers={"Authorization": "Bearer " + token})
-        with urlopen(request, timeout=12) as response:
-            return json.load(response)
+    request = Request(f"https://api.linode.com/v4/{path}", headers={"Authorization": "Bearer " + token})
+    with urlopen(request, timeout=12) as response:
+        return json.load(response)
+
+
+def inventory(token):
     def entries(path):
         try:
             page = 1
             while True:
-                result = fetch(f"{path}?page={page}")
+                result = read_linode(token, f"{path}?page={page}")
                 yield from result["data"]
                 if page >= result["pages"]:
                     return
@@ -82,7 +87,7 @@ def inventory(token):
         except HTTPError as error:
             if error.code not in (401, 403):
                 raise
-    account = fetch("account")
+    account = read_linode(token, "account")
     return {"account": account.get("company") or account["euuid"],
             "regions": [{"id": r["id"], "label": r.get("label", r["id"])} for r in entries("regions") if "Kubernetes" in r["capabilities"]],
             "clusters": [{key: r[key] for key in ("id", "label", "region", "k8s_version")} for r in entries("lke/clusters")],
@@ -164,7 +169,13 @@ class Installation:
         expect(":" not in credentials["DS2_USERNAME"], "The DS2 username cannot contain a colon.")
         config = {key: str(data.get(key, "")).strip() for key in (
             "region", "cluster_label", "namespace", "host", "bucket", "endpoint", "version", "cluster_mode", "bucket_mode",
-            "existing_id", "firewall_id", "node_port", "public_icmp_rule", "admin_cidrs", "worker_type", "pool_label_key", "pool_label_value")}
+            "existing_id", "firewall_id", "node_port", "admin_cidrs", "worker_type", "pool_label_key", "pool_label_value",
+            "dns_provider", "dns_zone", "dns_issuer_kind", "dns_issuer_name", "dns_secret_name", "dns_secret_key", "acme_email")}
+        config["public_icmp_rules"] = self.commands["approved_public_icmp_rules"](data) if config["firewall_id"] else []
+        config["control_plane_acl_enabled"] = data.get("control_plane_acl_enabled", True)
+        expect(type(config["control_plane_acl_enabled"]) is bool, "Set control_plane_acl_enabled to true or false.")
+        config["certificate_mode"] = data.get("certificate_mode", "manual")
+        expect(config["certificate_mode"] in ("manual", "automatic"), "Select a certificate issuance mode.")
         for key in ("namespace", "cluster_label"):
             expect(DNS_LABEL.fullmatch(config[key]), f"Enter a lowercase name for {key}.")
         expect(re.fullmatch(r"[a-z0-9-]+", config["region"]), "Enter an LKE region ID such as jp-osa.")
@@ -175,6 +186,10 @@ class Installation:
         expect(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]+", config["host"].lower()),
                "Enter the log intake domain, for example logs.example.com.")
         config["host"] = config["host"].lower()
+        if config["certificate_mode"] == "automatic":
+            self.check_dns_provider(config, credentials)
+        else:
+            credentials.pop("DNS_API_TOKEN", None)
         expect(re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", config["bucket"]), "Enter the Object Storage bucket name.")
         config["endpoint"] = self.commands["object_storage_host"](config["endpoint"], config["bucket"])
         expect(config["cluster_mode"] in ("new", "existing") and config["bucket_mode"] in ("new", "existing"),
@@ -188,18 +203,20 @@ class Installation:
         else:
             kubeconfig = None
             config["existing_id"] = ""
+        if config["cluster_mode"] == "new" and config["control_plane_acl_enabled"]:
             addresses = [part.strip() for part in config["admin_cidrs"].split(",") if part.strip()]
             expect(addresses, "Enter the public IPv4 CIDR for Kubernetes administration.")
             for address in addresses:
                 network = ipaddress.IPv4Network(address, strict=True)
                 expect(network.prefixlen and not network.is_private, "Enter a restricted public IPv4 CIDR for administrator access.")
             config["admin_cidrs"] = ", ".join(addresses)
+        else:
+            config["admin_cidrs"] = ""
         if config["firewall_id"]:
             expect(config["firewall_id"].isdigit() and int(config["firewall_id"]) > 0, "Enter the numeric firewall ID.")
             expect(credentials.get("LINODE_FIREWALL_TOKEN") and credentials["LINODE_FIREWALL_TOKEN"] != credentials["LINODE_TOKEN"],
                    "Enter a firewall attachment token separate from the installation token.")
-            expect(config["node_port"].isdigit() and 30000 <= int(config["node_port"]) <= 32767,
-                   "Enter the worker port allowed by the firewall, for example 30443.")
+            config["node_port"] = config["node_port"] or "30443"
         if config["node_port"]:
             expect(config["node_port"].isdigit() and 30000 <= int(config["node_port"]) <= 32767, "The worker port must be between 30000 and 32767.")
         if config["bucket_mode"] == "existing":
@@ -213,6 +230,29 @@ class Installation:
         if kubeconfig:
             atomic_write(self.private / "supplied-kubeconfig", kubeconfig)
         self.set_step("inputs", plan=None, resources=None)
+
+    @staticmethod
+    def check_dns_provider(config, credentials):
+        provider = config["dns_provider"]
+        expect(provider in ("existing", "cloudflare"), "Select an existing DNS-01 issuer or Cloudflare DNS.")
+        if provider == "existing":
+            expect(config["dns_issuer_kind"] in ("Issuer", "ClusterIssuer") and KUBE_NAME.fullmatch(config["dns_issuer_name"]),
+                   "Enter the kind and Kubernetes name of the existing DNS-01 issuer.")
+        else:
+            zone = config["dns_zone"].lower().removesuffix(".")
+            expect(DNS_DOMAIN.fullmatch(zone) and (config["host"] == zone or config["host"].endswith("." + zone)),
+                   "Enter the Cloudflare DNS zone that contains the log intake domain.")
+            config["dns_zone"] = zone
+            expect(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", config["acme_email"]), "Enter a valid Let's Encrypt contact email.")
+            if config["dns_secret_name"]:
+                expect(KUBE_NAME.fullmatch(config["dns_secret_name"]) and re.fullmatch(r"[-._a-zA-Z0-9]+", config["dns_secret_key"]),
+                       "Enter an existing Kubernetes Secret name and token key.")
+                expect(config["dns_secret_name"] not in {"ds2-letsencrypt-account", "ds2-ingest-tls", "ds2-ingest-basic", "ds2-archive-writer"},
+                       "Use a dedicated existing Secret for the Cloudflare token.")
+            else:
+                expect(credentials.get("DNS_API_TOKEN"), "Enter the Cloudflare DNS API token.")
+        if provider == "existing" or config["dns_secret_name"]:
+            credentials.pop("DNS_API_TOKEN", None)
 
     @staticmethod
     def check_kubeconfig(text):
@@ -238,7 +278,6 @@ class Installation:
         expect(not recorded or uuid.UUID(recorded["euuid"]) == uuid.UUID(account["euuid"]), "Use the Linode account associated with this installation.")
         self.state["account"] = {"euuid": account["euuid"], "company": account.get("company")}
         folder = tools(self.tool_cache, config["version"], self.notify)
-        os.environ["PATH"] = str(folder) + os.pathsep + "/usr/bin:/bin:/usr/sbin:/sbin"
         infra = self.engine / "infra"
         for name in (".terraform.lock.hcl", "main.tf", "modules/linode-aggregator/main.tf",
                      "environments/customer/terraform.tfvars.example.json", "environments/customer/connection.example.json"):
@@ -257,14 +296,16 @@ class Installation:
                    (target["cluster_label"], target["region"], target["kubernetes_version"]), "Check the existing LKE cluster name, region, and Kubernetes version.")
             target.update(worker_autoscaler=None, api_ipv4_cidrs=[])
         else:
-            target["api_ipv4_cidrs"] = config["admin_cidrs"].split(", ")
+            enabled = config.get("control_plane_acl_enabled", True)
+            target.update(control_plane_acl_enabled=enabled, api_ipv4_cidrs=config["admin_cidrs"].split(", ") if enabled else [])
         conn = read_json(infra / "environments/customer/connection.example.json")
         conn.update(namespace=config["namespace"], ingest_host=config["host"],
                     cloud_firewall_id=int(config["firewall_id"]) if config["firewall_id"] else None,
-                    public_icmp_rule=config["public_icmp_rule"] or None)
+                    public_icmp_rules=self.commands["approved_public_icmp_rules"](config) if config["firewall_id"] else [])
+        conn.pop("public_icmp_rule", None)
         conn.pop("kubeconfig", None)  # The engine stores the generated file in its private workspace.
         values = yaml.safe_load((self.source / "deploy/values/customer.yaml").read_text())
-        values["certificate"]["enabled"] = False
+        managed_tls.configure(values, config)
         if is_existing:
             values["nodeSelector"]["node.kubernetes.io/instance-type"] = config["worker_type"]
             if config["pool_label_key"]:
@@ -275,7 +316,7 @@ class Installation:
         atomic_write(infra / "environments/customer/connection.local.json", json.dumps(conn))
         atomic_write(self.engine / "deploy/values/customer.local.yaml", yaml.safe_dump(values))
         self.scope["ROOT"] = self.engine
-        environment = self.commands["Environment"]("customer")
+        environment = self.commands["Environment"]("customer", tool_directory=folder)
         environment.preflight()
         return environment
 
@@ -338,7 +379,12 @@ class Installation:
 
     def start_certificate(self, restart=False):
         expect(self.state["step"] == ("txt" if restart else "terms"), "This step does not accept a certificate request.")
-        order = CertificateOrder(self.private / "acme")
+        if self.settings.get("certificate_mode") == "automatic":
+            expect(not restart, "Retry automatic DNS-01 from the current installation step.")
+            self.set_step("managed-certificate")
+            self.advance()
+            return
+        order = self.manual_order()
         if restart:
             order.restart()
         self.notify("Requesting a Let's Encrypt certificate")
@@ -347,9 +393,35 @@ class Installation:
         if challenge is None:
             self.advance()
 
-    def install_certificate(self, env, order):
+    def begin_manual_renewal(self):
+        expect(self.state["step"] == "done" and self.settings.get("certificate_mode", "manual") == "manual",
+               "Only a completed manual TLS installation can start manual renewal.")
+        self.set_step("terms", renewal_id=uuid.uuid4().hex, txt_record=None)
+
+    def manual_order(self):
+        renewal_id = self.state.get("renewal_id")
+        if renewal_id:
+            expect(re.fullmatch(r"[a-f0-9]{32}", renewal_id), "Invalid certificate renewal state.")
+        return CertificateOrder(self.private / ("acme-" + renewal_id if renewal_id else "acme"))
+
+    def install_certificate(self, env, order, *, renewal=False):
         name = env.values["tlsSecret"]
         existing = self.commands["get"](env.kube + ["get", "secret", name, "--ignore-not-found", "-o", "json"])
+        if renewal:
+            expect(existing, "The manual TLS Secret is missing. Check the installation namespace.")
+            secret = json.loads(existing)
+            metadata = secret["metadata"]
+            expect(secret["type"] == "kubernetes.io/tls" and
+                   "cert-manager.io/certificate-name" not in metadata.get("annotations", {}) and
+                   not any(owner.get("kind") == "Certificate" for owner in metadata.get("ownerReferences", [])),
+                   "Only an existing manual TLS Secret can be renewed in this mode.")
+            new_data = {name: base64.b64encode(path.read_bytes()).decode("ascii") for name, path in
+                        (("tls.crt", order.chain_path), ("tls.key", order.key_path))}
+            if any(secret["data"].get(key) != value for key, value in new_data.items()):
+                expect(metadata.get("resourceVersion"), "The current TLS Secret version could not be read.")
+                secret["data"].update(new_data)
+                self.run(env.kube + ["replace", "-f", "-"], input=json.dumps(secret))
+            return
         if existing:
             actual = base64.b64decode(json.loads(existing)["data"]["tls.crt"])
             expect(actual == order.chain_path.read_bytes(), "A different HTTPS certificate already exists in this namespace.")
@@ -360,7 +432,7 @@ class Installation:
     def advance(self):
         while True:
             step = self.state["step"]
-            if step not in ("prepare", "expose", "a", "txt", "deploy", "test"):
+            if step not in ("prepare", "expose", "a", "txt", "managed-certificate", "deploy", "test", "renew-deploy", "renew-verify"):
                 return
             env = self.environment() if step not in ("a", "txt") else None
             if step == "prepare":
@@ -396,19 +468,36 @@ class Installation:
                 self.set_step("terms")
                 return
             elif step == "txt":
-                order = CertificateOrder(self.private / "acme")
+                order = self.manual_order()
                 self.notify("Checking DNS and the HTTPS certificate")
                 if not order.finish():
                     self.notify("The TXT record has not propagated yet.")
                     return
+                self.set_step("renew-deploy" if self.state.get("renewal_id") else "deploy")
+            elif step == "managed-certificate":
+                self.notify("Preparing cert-manager, the DNS-01 issuer, and HTTPS certificate reloads")
+                managed_tls.prepare(env, self.settings, self.credentials, self.run)
                 self.set_step("deploy")
             elif step == "deploy":
                 self.notify("Installing the collectors and autoscaling components")
-                self.install_certificate(env, CertificateOrder(self.private / "acme"))
+                managed = self.settings.get("certificate_mode") == "automatic"
+                if not managed:
+                    self.install_certificate(env, CertificateOrder(self.private / "acme"))
                 env.register_secrets()
-                env.bootstrap()
+                env.bootstrap(require_tls=not managed)
                 env.deploy()
                 self.set_step("test")
+            elif step == "renew-deploy":
+                env.kubernetes_context()
+                self.install_certificate(env, self.manual_order(), renewal=True)
+                self.run(env.kube + ["rollout", "restart", f"deployment/{env.release}-ingress"])
+                self.set_step("renew-verify")
+            elif step == "renew-verify":
+                self.run(env.kube + ["rollout", "status", f"deployment/{env.release}-ingress", "--timeout=5m"])
+                env.verify()
+                self.set_step("done", renewal_id=None, txt_record=None)
+                self.notify("The renewed HTTPS certificate is being served.")
+                return
             else:
                 self.test_logs(env)
                 return
@@ -431,7 +520,12 @@ class Installation:
         expect((folder / "expected.json").is_file() and (folder / "responses.jsonl").is_file(),
                "The previous test stopped while sending. Choose Send new test logs.")
         report = archive.reconcile(folder, env.values, stored, timeout=390, require_merge=False)
-        self.set_step("done" if report["passed"] else "test", report=report, report_path=str(folder / "report.json"))
+        status = None
+        if report["passed"] and self.settings.get("certificate_mode") == "automatic":
+            certificate = env.kubejson("certificate.cert-manager.io", env.release)["status"]
+            status = {key: certificate[key] for key in ("notAfter", "renewalTime") if key in certificate}
+        self.set_step("done" if report["passed"] else "test", report=report, report_path=str(folder / "report.json"),
+                      certificate_status=status)
         if not report["passed"]:
             self.notify("Log verification has not passed. Review the results and check again.")
 

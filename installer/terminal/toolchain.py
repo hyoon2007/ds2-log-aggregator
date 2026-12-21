@@ -35,15 +35,18 @@ def checked_download(url, checksum_url, filename=None):
 
 
 def tools(folder, k8s_version, notify):
-    system = {"Darwin": "darwin", "Linux": "linux"}.get(platform.system())
-    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64"}.get(platform.machine())
-    if not system or not arch:
-        raise ValueError("A 64-bit Intel/AMD or ARM system running macOS or Linux is required.")
+    system = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}.get(platform.system())
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(platform.machine().lower())
+    windows = system == "windows"
+    if not system or not arch or (windows and arch != "amd64"):
+        raise ValueError("Use macOS or Linux on 64-bit Intel/AMD or ARM, or Windows on 64-bit Intel/AMD.")
+    suffix = ".exe" if windows else ""
     kubectl = KUBECTL[k8s_version]
     target = f"{system}-{arch}"
     folder = Path(folder) / f"{target}-{TERRAFORM}-{HELM}-{kubectl}"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     def install(name, source):
+        name += suffix
         path = folder / name
         if path.is_file():
             return
@@ -59,15 +62,19 @@ def tools(folder, k8s_version, notify):
         name = f"terraform_{TERRAFORM}_{system}_{arch}.zip"
         payload = checked_download(base + f"_{system}_{arch}.zip", base + "_SHA256SUMS", name)
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            return archive.read("terraform")
+            return archive.read("terraform" + suffix)
 
     def helm():
-        url = f"https://get.helm.sh/helm-v{HELM}-{target}.tar.gz"
+        extension = "zip" if windows else "tar.gz"
+        url = f"https://get.helm.sh/helm-v{HELM}-{target}.{extension}"
         payload = checked_download(url, url + ".sha256sum")
+        if windows:
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                return archive.read(f"{target}/helm.exe")
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
             return archive.extractfile(f"{target}/helm").read()
 
-    kubectl_url = f"https://dl.k8s.io/release/v{kubectl}/bin/{system}/{arch}/kubectl"
+    kubectl_url = f"https://dl.k8s.io/release/v{kubectl}/bin/{system}/{arch}/kubectl{suffix}"
     install("terraform", terraform)
     install("helm", helm)
     install("kubectl", lambda: checked_download(kubectl_url, kubectl_url + ".sha256"))

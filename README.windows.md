@@ -1,23 +1,13 @@
-# DS2 Log Collector installation on Windows
+# Install the DS2 Log Collector on Windows
 
-Open the accompanying Windows installation guide and follow the steps in PowerShell. Use the native Windows versions of Terraform, Helm 3, kubectl, and Python.
-
-Extract the Windows ZIP. In PowerShell, open the extracted project directory, create a Python virtual environment, and check the installer commands:
+Use Windows 11 x64 on Intel or AMD with internet access. Get `ds2-log-aggregator-installer-windows-x64.zip` and its Word guide. Extract the ZIP, open PowerShell in the folder containing `install.cmd`, and run:
 
 ```powershell
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-py -3.13 -m venv .venv
-$Python = Join-Path $PWD '.venv\Scripts\python.exe'
-& $Python -m pip install -r scripts/requirements.txt
-& $Python ./scripts/aggregator --help
+.\install.cmd
 ```
 
-Keep your installation directory and `.env` accessible only to installation administrators. Set `LINODE_TOKEN` and run `& $Python ./scripts/aggregator account` to verify the account and obtain its EUUID. Set `bucket_name`, `endpoint`, `access_key`, and `secret_key` for Object Storage. Set `DS2_USERNAME` and `DS2_PASSWORD` to the same Basic authentication credentials used by the DS2 destination.
+The bundled `uv.exe` sets up Python and its packages in your user directory. The installer downloads the native Windows editions of Terraform, Helm, and kubectl. Use your normal Windows account and existing PowerShell. The package needs no WSL.
 
-After filling in the configuration files, run preflight:
+Review the Linode account and Terraform plan before approving changes. Use **Save and exit** to stop at plan review. To resume, run the same command and select the saved installation. In a completed installation, check both the count of HTTP 200 responses and the count of matching records in Object Storage before connecting DS2. The installation directory is under `%LOCALAPPDATA%\DS2 Installer` by default. Keep its credentials, certificate keys, and Terraform state private.
 
-```powershell
-& $Python ./scripts/aggregator preflight
-```
-
-Use the same PowerShell command format for `plan`, `apply`, `prepare-kubeconfig`, `expose`, `register-secrets`, `deploy`, `verify`, and `smoke`. Follow the Windows installation guide for the required inputs, the DNS and TLS steps, and the success checks after each command.
+The Windows archive and shared installer tests were checked. The end-to-end Windows installation check remains pending. For the screens, examples, and checksums, use the [English Word guide](guides/ds2-install-en-windows.docx) or the [한국어 Word guide](guides/ds2-install-ko-windows.docx). See the [installation and operations README](README.md) for the shared settings.

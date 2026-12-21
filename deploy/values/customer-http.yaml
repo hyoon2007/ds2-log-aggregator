@@ -1,5 +1,3 @@
-# Apply after customer.yaml and set safeScaleDown.image to a build with HTTP intake support.
+# Apply after customer.yaml to use HTTP between NGINX and the collector.
 ingressProxy:
   upstreamProtocol: http
-safeScaleDown:
-  image: ""

@@ -40,13 +40,19 @@ def main(*, checkpoint=False):
     logger = logging.getLogger("collector-drain")
     env = os.environ
     pod = collector_pod(env)
+    intake_backlog = None
     if checkpoint:
+        max_inflight = int(env.get("DS2_MAX_INFLIGHT", "0"))
+        if max_inflight < 0:
+            raise ValueError("DS2_MAX_INFLIGHT must be nonnegative")
+        if "DS2_INTAKE_BACKLOG" in env:
+            intake_backlog = int(env["DS2_INTAKE_BACKLOG"])
         store = Store("/state", pod.uid, pod.pvc_uid())
         try:
             sealed = store.read().phase != "active"
         except (OSError, ValueError):
             sealed = True
-        gate = Gate(sealed=sealed)
+        gate = Gate(sealed=sealed, max_inflight=max_inflight or None)
         journal = None
     else:
         journal, archive = journal_archive(env)
@@ -54,7 +60,8 @@ def main(*, checkpoint=False):
     basic = Path("/etc/ds2/basic")
     serve(gate, journal, logger, path=env["DS2_PATH"], username=(basic / "username").read_bytes(),
           password=(basic / "password").read_bytes(), cert="/etc/ds2/tls/tls.crt",
-          key="/etc/ds2/tls/tls.key", vector_port=8444)
+          key="/etc/ds2/tls/tls.key", vector_port=8444, intake_backlog=intake_backlog,
+          intake_protocol=env.get("DS2_INTAKE_PROTOCOL", "https"))
     stop = Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     if checkpoint:

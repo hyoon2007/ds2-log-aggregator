@@ -1,6 +1,24 @@
 # DS2 Vector Aggregator installation and operations
 
-This README covers the manual installation commands and operating settings. For interactive setup on macOS or Linux, start with the [terminal installer README](installer/terminal/README.md) and download the [release package and Korean Word guide](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.21).
+The interactive installer provisions or reuses an LKE cluster and Object Storage bucket, walks you through DNS and TLS, and verifies delivery before you connect DS2. Use the same installation prompts on either platform.
+
+| Installer archive | Run from the extracted folder | Word guides |
+| --- | --- | --- |
+| `ds2-log-aggregator-installer.tar.gz` for macOS and glibc-based Linux | `./install` in a terminal | [한국어](guides/ds2-install-ko-macos-linux.docx), [English](guides/ds2-install-en-macos-linux.docx) |
+| `ds2-log-aggregator-installer-windows-x64.zip` for Windows 11 on Intel or AMD | `.\install.cmd` in PowerShell | [한국어](guides/ds2-install-ko-windows.docx), [English](guides/ds2-install-en-windows.docx) |
+
+The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. The Windows end-to-end run remains pending. [Windows instructions](README.windows.md)
+
+The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. DNS-01 can run manually or automatically via cert-manager. For automatic DNS-01, configure Cloudflare in the installer or supply a preconfigured Issuer or ClusterIssuer for your DNS provider. To request a replacement certificate in manual mode, reopen the completed installation and choose **Renew the manual HTTPS certificate?**.
+
+Use matching archives and guide checksums. Maintainers can build both archives from this checkout using Python 3 and internet access:
+
+```sh
+python3 installer/terminal/package.py
+python3 installer/terminal/package.py --windows
+```
+
+See the [interactive installer README](installer/terminal/README.md) for the supported flows. The sections below cover the manual CLI and operating settings.
 
 Terraform provisions LKE and Object Storage. Once the Helm `LoadBalancer` Service receives a NodeBalancer IPv4 address, the installer prints the DNS A record to create. The customer's DNS administrator creates the A record. For managed TLS, cert-manager handles the DNS-01 TXT challenge and renews the certificate. A preissued TLS certificate and key can also be supplied for manual TLS.
 
@@ -8,7 +26,7 @@ The default for new installations is the `integrated` profile. The NodeBalancer 
 
 To route to a separate collector Service in the same namespace, set `ingressProxy.upstream.serviceName` and `ingressProxy.upstream.port` in `customer.local.yaml`. The installer uses these values on Helm upgrades. Leave these fields unset for a standard integrated installation to use the release's `aggregator-vector` Service.
 
-To use internal HTTP, set `ingressProxy.upstreamProtocol` to `http` in `customer.local.yaml` and point `safeScaleDown.image` to a new image digest that supports HTTP intake. If you run Helm directly, apply the [internal HTTP values overlay](deploy/values/customer-http.yaml) after `customer.yaml`. NGINX receives public traffic over HTTPS. A NetworkPolicy allows access to collector port 8443 from the selected NGINX pods in the same namespace. For a cutover to a separate collector release, set `ingressProxy.upstream.protocol: http` on the proxy release and `ingressProxy.additionalProxyRelease` to the existing NGINX release name on the collector release. Verify NetworkPolicy enforcement in the cluster before cutover. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+The default sidecar supports internal HTTPS and HTTP. To use internal HTTP, set `ingressProxy.upstreamProtocol` to `http` in `customer.local.yaml`. If you run Helm directly, apply the [internal HTTP values overlay](deploy/values/customer-http.yaml) after `customer.yaml`. NGINX receives public traffic over HTTPS. A NetworkPolicy allows access to collector port 8443 from the selected NGINX pods in the same namespace. For a cutover to a separate collector release, set `ingressProxy.upstream.protocol` to `http` on the proxy release and `ingressProxy.additionalProxyRelease` to the existing NGINX release name on the collector release. Verify NetworkPolicy enforcement in the cluster before cutover. [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
 ## Baseline sizing and assumptions
 
@@ -21,9 +39,7 @@ To use internal HTTP, set `ingressProxy.upstreamProtocol` to `http` in `customer
 | Other components | OpenKruise, KEDA, and two NGINX replicas share these workers. Use an existing Grafana instance or install it separately. |
 | Initial PVC capacity | `2 × 200Gi + 20Gi = 420Gi`. Collector PVCs persist after scale-down, and volume charges continue until the volumes are removed. |
 
-Two evenly loaded collectors receive `2,315 hits/s` each at the expected average of `4,630 hits/s`. The design target of `3,000 hits/s` per collector adds about 30% headroom. At this sustained rate, `18,230 hits/s` peak traffic needs seven active collectors, or eight to tolerate one unavailable during the peak. New workers and volume attachments take time. Validate sustained throughput and distribution using the actual DS2 batch profile.
-
-A sample averaged `2.6 kB` per uncompressed line. At one line per hit and `3,000 hits/s`, the input is about `7.8 MB/s`, or about six hours of theoretical backlog in an empty `160GiB` buffer. The default checkpoint mode stores accepted and delivered counts and the pod and PVC identities in a small file when scale-down begins. Measure usable buffer time with the actual record sizes, filesystem usage, and upload throughput. [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
+Size for the actual DS2 traffic, POST frequency, and record sizes. Use the measured rate of incoming uncompressed data to estimate how long a `160GiB` buffer can absorb an outage. Allow for actual filesystem usage and the time required to add workers and attach volumes. The checkpoint stores accepted and delivered counts and the pod and PVC identities when scale-down begins. [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
 
 For an existing LKE cluster, the operator manages worker types and autoscaling limits. Follow the Linode CSI offline procedure for existing PVC expansion. [Linode CSI deployment and volume expansion](https://linode.github.io/linode-blockstorage-csi-driver/docs/deployment.html)
 
@@ -81,6 +97,8 @@ Issue the dedicated firewall token in the installation account. Grant **Account,
 Allow approved DS2 and verification sources to reach the ingestion address on TCP 443. DNS-01 works with inbound TCP 80 closed. Allow cert-manager to reach ACME and the DNS provider API over HTTPS and to resolve the DNS challenge records. For zones with a CAA policy, check that `letsencrypt.org` is authorized to issue the certificate. [Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
 
 If you set `cloud_firewall_id`, add a top-level setting such as `nodePort: 30443` alongside `stream` in `deploy/values/customer.local.yaml`. Use the TCP port that the firewall allows from the NodeBalancer backends (`192.168.255.0/24`). Preflight stops and reports the configuration file if the port is missing or blocked. The public HTTPS port is 443. [LKE network and firewall configuration](https://techdocs.akamai.com/cloud-computing/docs/lke-network-firewall-details)
+
+If the approved firewall contains public ICMP rules, list their names in `public_icmp_rules` in `connection.local.json`. Preflight accepts named, approved ICMP rules and reports any other inbound rule that accepts all IPv4 or IPv6 sources. Restrict the source ranges of the reported rules in Cloud Manager before retrying. Earlier configuration files with one `public_icmp_rule` value continue to work.
 
 For an existing LKE cluster, keep `worker_autoscaler` set to `null` and manage the selected pool's autoscaling in LKE. If there are several node pools, use a persistent `nodeSelector` label to select one collector pool, including newly added and replacement nodes.
 
@@ -205,7 +223,7 @@ Each collector batches independently, so several `.log.gz` objects in one hourly
 
 - **Monitor prolonged storage failures and PVC usage.** The customer integrated profile retries S3 `403 AccessDenied` in checkpoint mode. Check the bucket, region, and S3 writer permissions, then reconcile the records for the outage window after restoring access. The `block` policy waits for buffer space, so a full buffer can delay or fail intake requests. Monitor buffer usage, free PVC space, and S3 errors together. Retained PVCs continue to incur storage charges. [Vector S3 retry policy](https://vector.dev/docs/reference/configuration/sinks/aws_s3/#retry_strategy) · [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
 - **Investigate a blocked scale-down.** The default checkpoint mode compares accepted and delivered counts to decide when to release the deletion hold. When a pod stays in `PreparingDelete`, check `ds2_collector_scale_down_blocked`, the sidecar logs, Vector's disk buffer metrics, and the objects written by the pod. Retain the PVC until archive reconciliation is complete.
-- **Check intake limits against actual DS2 batches.** The sidecar limits each request to 8MiB gzip, 32MiB decompressed, and 50,000 records. Check real DS2 batches against these limits before switching traffic.
+- **Check intake using actual DS2 batches.** Sidecar v0.4.0 streams the gzip body to Vector and tracks in-flight requests during safe scale-down. The default profile leaves the sidecar admission cap disabled, sets the intake TCP backlog to 128, and uses Vector's native request and decompression limits. Check large batches and bursts before switching traffic.
 
 ## Renewal checks and troubleshooting
 
@@ -279,7 +297,7 @@ In the [local Prometheus UI](http://127.0.0.1:9090), inspect `up{job="ds2-collec
 
 ### PVC checkpoint-based scale-down
 
-The customer integrated profile uses public sidecar `v0.3.0` and `safeScaleDown.mode: checkpoint`. The checkpoint records accepted and delivered counts and the pod and PVC identities when scale-down begins. To migrate an existing `journal` release, drain the old buffers and reconcile the archive before switching ingestion to a new release with fresh PVCs. Preserve the old PVCs and journals until reconciliation and the rollback window are complete.
+The customer integrated profile uses public sidecar `v0.4.0` and `safeScaleDown.mode: checkpoint`. The checkpoint records accepted and delivered counts and the pod and PVC identities when scale-down begins. To migrate an existing `journal` release, drain the old buffers and reconcile the archive before switching ingestion to a new release with fresh PVCs. Preserve the old PVCs and journals until reconciliation and the rollback window are complete.
 
 In checkpoint mode, Vector retries S3 `403` responses. The sidecar holds deletion when it lacks a valid checkpoint, when delivery counts cannot be reconciled after a restart, or when it sees discarded events. If both containers restart after some batches were stored, deletion can remain on hold after all records reach Object Storage. Check `ds2_collector_scale_down_blocked` and the `DS2CollectorScaleDownBlocked` alert for the reason, and preserve the PVC while verifying the archive. The sidecar no longer needs an S3 reader Secret in checkpoint mode. The operator's `reconcile` command still needs read access to the target prefix.
 
@@ -295,10 +313,10 @@ The source repository maintainer publishes the image once per release. Customers
 
 ## Pull the sidecar image on LKE
 
-The integrated profile pins public version `v0.3.0` at the following address. LKE pulls the image during installation. Customers can install without running the publishing workflow. [Shared Helm values](deploy/values/customer.yaml) · [Public GHCR package](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
+The integrated profile pins public version `v0.4.0` at the following address. LKE pulls the image during installation. Customers can install without running the publishing workflow. [Shared Helm values](deploy/values/customer.yaml) · [Public GHCR package](https://github.com/hyoon2007/ds2-log-aggregator/pkgs/container/collector-drain)
 
 ```text
-ghcr.io/hyoon2007/collector-drain@sha256:f1af015cc5e247b654a37a759d02908d5681f65ba43b93384d45f2e41c08954e
+ghcr.io/hyoon2007/collector-drain@sha256:4c373477e4eefce8a938394682a51f4f88fe99d03d72e4af4eb9834eef618b0e
 ```
 
 When the public GHCR digest is set in `safeScaleDown.image`, LKE workers pull it from `ghcr.io` without authentication. The default `integrated` profile includes the public image digest. The workflow targets `linux/amd64`, so make sure the workers using this image have `kubernetes.io/arch` set to `amd64`. [Pull public GitHub container images](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Kubernetes container images](https://kubernetes.io/docs/concepts/containers/images/)
@@ -345,4 +363,4 @@ The Terraform tests use a mock provider. The local smoke test requires a host Ve
 
 ## Maintaining the documentation
 
-Use this README as the installation reference. Keep the separate installation guide and the shared Helm examples aligned with the current profile, DNS-01 configuration, and image digest. [English test results](TEST_RESULTS.en.md)
+Update the Korean and English Word guides together when installer prompts, the shared Helm profile, or archive checksums change. Keep historical test results tied to their tested versions. [English test results](TEST_RESULTS.en.md), [한국어 테스트 결과](TEST_RESULTS.md)

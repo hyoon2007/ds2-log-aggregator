@@ -15,10 +15,12 @@ import time
 import zlib
 
 from archive import digest
+from stream import InvalidBody, RequestReader, body_blocks, content_length, forward
 
 MAX_BODY = 8 * 1024 * 1024
 MAX_EXPANDED = 32 * 1024 * 1024
 MAX_RECORDS = 50000
+CHECKPOINT_INTAKE_BACKLOG = 128
 
 
 class Gate:
@@ -49,7 +51,7 @@ class Gate:
 
     def enter(self):
         with self.lock:
-            if not self.available() or self.inflight == self.max_inflight:
+            if not self.available() or (self.max_inflight is not None and self.inflight >= self.max_inflight):
                 return False
             self.inflight += 1
             return True
@@ -150,6 +152,10 @@ class Intake(Handler):
     def setup(self):
         super().setup()
         self.connection.settimeout(12)
+        if getattr(self.server, "journal", None) is None:
+            self.rfile.close()
+            self.reader = RequestReader(self.connection)
+            self.rfile = io.BufferedReader(self.reader)
 
     def exact(self, size):
         result = self.rfile.read(size)
@@ -197,6 +203,40 @@ class Intake(Handler):
             return False
         return super().handle_expect_100()
 
+    def upstream_headers(self, encoding):
+        return {
+            "Authorization": self.server.auth.decode("latin1"),
+            "Content-Encoding": encoding,
+            "Content-Type": self.headers.get("Content-Type", "application/octet-stream"),
+        }
+
+    def forward_stream(self, encoding):
+        received = 0
+        body_complete = False
+
+        def counted_blocks(length):
+            nonlocal received, body_complete
+            for block in body_blocks(self.rfile, length):
+                received += len(block)
+                yield block
+            body_complete = True
+
+        try:
+            length = content_length(self.headers)
+            code, close = forward(
+                self.connection, self.reader, counted_blocks(length), length=length,
+                headers=self.upstream_headers(encoding), path=self.path,
+                port=self.server.vector_port, timeout=self.server.upstream_timeout,
+            )
+        except InvalidBody:
+            code, close = 400, True
+        except (OSError, HTTPException):
+            code, close = 503, True
+        finally:
+            if encoding == "gzip" and body_complete:
+                self.server.intake_metrics.gzip_body(received)
+        self.reply(code, close=close or code >= 500)
+
     def do_POST(self):
         if self.path != self.server.path:
             self.reply(404, close=True)
@@ -212,6 +252,9 @@ class Intake(Handler):
             if encoding not in ("gzip", "identity"):
                 self.reply(415, close=True)
                 return
+            if self.server.journal is None:
+                self.forward_stream(encoding)
+                return
             try:
                 payload = self.body()
                 if encoding == "gzip":
@@ -223,13 +266,8 @@ class Intake(Handler):
             upstream = HTTPConnection("127.0.0.1", self.server.vector_port, timeout=self.server.upstream_timeout)
             try:
                 upstream.connect()
-                if self.server.journal is not None:
-                    self.server.journal.record(count_records(expanded))
-                upstream.request("POST", self.path, payload, headers={
-                    "Authorization": self.server.auth.decode("latin1"),
-                    "Content-Encoding": encoding,
-                    "Content-Type": self.headers.get("Content-Type", "application/octet-stream"),
-                })
+                self.server.journal.record(count_records(expanded))
+                upstream.request("POST", self.path, payload, headers=self.upstream_headers(encoding))
                 response = upstream.getresponse()
                 response.read()
                 code = response.status
@@ -248,7 +286,7 @@ class Intake(Handler):
 class Status(Handler):
     def do_GET(self):
         available, sealed, inflight = self.server.gate.status()
-        if self.path == "/ready":
+        if self.path == "/ready" or (self.path == "/ready-http" and self.server.intake_protocol == "http"):
             if available:
                 try:
                     with socket.create_connection(("127.0.0.1", self.server.vector_port), timeout=.4):
@@ -268,13 +306,22 @@ class Status(Handler):
             self.reply(404)
 
 
-class TLSReceiver(ThreadingHTTPServer):
-    def __init__(self, address, cert, key, logger):
+class IntakeReceiver(ThreadingHTTPServer):
+    def __init__(self, address, *, backlog=None):
+        if backlog is not None:
+            if not 1 <= backlog <= 2147483647:
+                raise ValueError("intake backlog must be between 1 and 2147483647")
+            self.request_queue_size = backlog
+        super().__init__(address, Intake)
+
+
+class TLSReceiver(IntakeReceiver):
+    def __init__(self, address, cert, key, logger, *, backlog=None):
         self.logger = logger
         self.certificate_files = (Path(cert), Path(key))
         self.loaded = None
         self.reload_certificate()
-        super().__init__(address, Intake)
+        super().__init__(address, backlog=backlog)
 
     def reload_certificate(self):
         # Kubernetes replaces the Secret projection symlink on rotation. Resolve
@@ -301,9 +348,22 @@ class TLSReceiver(ThreadingHTTPServer):
 
 
 def serve(gate, journal, logger, *, path, username, password, cert, key, vector_port,
-          intake=("0.0.0.0", 8443), status=("0.0.0.0", 9690), upstream_timeout=10):
-    receiver = TLSReceiver(intake, cert, key, logger)
-    observer = ThreadingHTTPServer(status, Status)
+          intake=("0.0.0.0", 8443), status=("0.0.0.0", 9690), upstream_timeout=10, intake_backlog=None,
+          intake_protocol="https"):
+    if intake_backlog is None and journal is None:
+        intake_backlog = CHECKPOINT_INTAKE_BACKLOG
+    if intake_protocol == "https":
+        receiver = TLSReceiver(intake, cert, key, logger, backlog=intake_backlog)
+    elif intake_protocol == "http" and journal is None:
+        receiver = IntakeReceiver(intake, backlog=intake_backlog)
+    else:
+        raise ValueError("intake protocol must be https, or http in checkpoint mode")
+    try:
+        observer = ThreadingHTTPServer(status, Status)
+    except OSError:
+        receiver.server_close()
+        raise
+    observer.intake_protocol = intake_protocol
     intake_metrics = IntakeMetrics()
     for server in (receiver, observer):
         server.gate, server.vector_port, server.logger = gate, vector_port, logger

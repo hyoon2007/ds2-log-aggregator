@@ -66,6 +66,14 @@ class EnvironmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing_cluster_id must be JSON null without quotes"):
             commands.Environment("validation")
 
+    def test_installation_uses_explicit_windows_executable_paths(self):
+        tools = self.root / "Windows tools"
+        with patch.object(commands, "os", wraps=os) as windows:
+            windows.name = "nt"
+            env = commands.Environment("validation", tool_directory=tools)
+        for argv, name in ((env.tf, "terraform.exe"), (env.helm, "helm.exe"), (env.kube, "kubectl.exe")):
+            self.assertEqual(argv[0], str(tools / name))
+
     def downloaded_kubeconfig(self, server):
         return yaml.safe_dump({
             "current-context": "downloaded",
@@ -401,17 +409,18 @@ class EnvironmentTests(unittest.TestCase):
         certificate = {"kind": "Certificate", "metadata": service["metadata"], "spec": {
             "dnsNames": [env.conn["ingest_host"]], "secretName": env.values["tlsSecret"], "issuerRef": env.issuer_ref()}}
         for fail_wait in (False, True):
+            response = {"items": [{"spec": {"dnsName": env.conn["ingest_host"]}, "status": {"reason": "DNS provider permission denied"}}]} if fail_wait else certificate
             def operation(args, **kwargs):
                 if fail_wait and "--for=condition=Ready" in args:
                     raise subprocess.CalledProcessError(1, args)
 
             with self.subTest(fail_wait=fail_wait), patch.object(env, "check_dns"), \
-                 patch.object(env, "kubejson", side_effect=[service, issuer, certificate]), \
+                 patch.object(env, "kubejson", side_effect=[service, issuer, response]), \
                  patch.object(env, "find_resource", side_effect=[None, None]), patch.object(commands, "get", return_value=""), \
                  patch.object(env, "dry_run_chart") as dry_run, patch.object(env, "check_secret") as secret, \
                  patch.object(env, "verify") as verify, patch.object(commands, "run", side_effect=operation) as run:
                 if fail_wait:
-                    with self.assertRaises(subprocess.CalledProcessError):
+                    with self.assertRaisesRegex(ValueError, "DNS provider permission denied"):
                         env.deploy()
                     verify.assert_not_called()
                     secret.assert_not_called()
@@ -495,6 +504,31 @@ class EnvironmentTests(unittest.TestCase):
                 firewall, {"inbound_policy": "DROP", "inbound": [dict(rule, protocol="TCP")]}]):
             with self.assertRaisesRegex(ValueError, "accepting all"):
                 env.firewall()
+
+    def test_shared_firewall_allows_multiple_approved_public_icmp_rules(self):
+        env = commands.Environment("validation")
+        env.conn["public_icmp_rules"] = ["ping-v4", "ping-v6"]
+        firewall = {"label": "example-ingress-firewall", "status": "enabled"}
+        ipv4 = {"label": "ping-v4", "action": "ACCEPT", "protocol": "ICMP", "ports": None,
+                "addresses": {"ipv4": ["0.0.0.0/0"]}}
+        ipv6 = dict(ipv4, label="ping-v6", addresses={"ipv6": ["::/0"]})
+        rules = {"inbound_policy": "DROP", "inbound": [ipv4, ipv6]}
+        with patch.object(commands, "api", side_effect=[firewall, rules]):
+            self.assertEqual(env.check_firewall(42), [ipv4, ipv6])
+
+        cases = (([ipv4, dict(ipv6, protocol="TCP", ports="443")], "ping-v6 | TCP | ports: 443"),
+                 ([ipv4, dict(ipv6, protocol="UDP", ports="53")], "ping-v6 | UDP | ports: 53"),
+                 ([dict(ipv4, protocol="TCP", ports="443", addresses={"ipv4": ["0.0.0.0/1", "128.0.0.0/1"]}), ipv6],
+                  "ping-v4 | TCP | ports: 443"),
+                 ([ipv4, dict(ipv6, protocol="ALL")], "ping-v6 | ALL"),
+                 ([ipv4, dict(ipv6, label="different")], "different | ICMP"),
+                 ([ipv4, dict(ipv6, label="ping-v4")], "ping-v4 | ICMP"))
+        for changed, expected in cases:
+            with self.subTest(expected=expected), patch.object(commands, "api", side_effect=[
+                    firewall, dict(rules, inbound=changed)]):
+                with self.assertRaises(ValueError) as error:
+                    env.check_firewall(42)
+                self.assertIn(expected, str(error.exception))
 
     def test_manual_nodebalancer_firewall_requires_live_attachment_and_no_annotation(self):
         self.conn.update(firewall_label="ds2-collector-firewall", worker_firewall_after_create_id=42,

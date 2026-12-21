@@ -7,5 +7,5 @@
   "namespace": "ds2-collector",
   "ingest_host": "logs.example.invalid",
   "cloud_firewall_id": null,
-  "public_icmp_rule": null
+  "public_icmp_rules": []
 }

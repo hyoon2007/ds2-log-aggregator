@@ -2,6 +2,7 @@
 """Environment-bound installation and verification entry points."""
 import argparse
 import base64
+from collections import Counter
 import datetime as dt
 import hashlib
 import ipaddress
@@ -42,11 +43,49 @@ READER_CREDENTIALS = {"access_key": "AWS_ACCESS_KEY_ID", "secret_key": "AWS_SECR
 STORAGE_ADDRESS = ("bucket_name", "endpoint")
 STORAGE_CREDENTIALS = {"access_key": "access_key", "secret_key": "secret_key"}
 LINODE_SIGNING_REGION = "us-east-1"
+TERMINAL_DNS_CREDENTIAL = "DNS_API_TOKEN"
 
 
 def check(condition, msg):
     if not condition:
         raise ValueError(msg)
+
+
+def firewall_rule_sources(rule):
+    return [source for addresses in rule["addresses"].values() for source in addresses]
+
+
+def firewall_rule_allows_all_sources(rule):
+    sources = [ipaddress.ip_network(source, strict=False) for source in firewall_rule_sources(rule)]
+    for version in (4, 6):
+        collapsed = ipaddress.collapse_addresses(source for source in sources if source.version == version)
+        if any(source.prefixlen == 0 for source in collapsed):
+            return True
+    return False
+
+
+def public_inbound_rules(rules):
+    return [rule for rule in rules if rule["action"] == "ACCEPT" and firewall_rule_allows_all_sources(rule)]
+
+
+def public_icmp_candidates(rules):
+    labels = Counter(rule.get("label") for rule in rules)
+    return {rule["label"] for rule in rules if rule.get("label") and labels[rule["label"]] == 1
+            and rule.get("protocol") == "ICMP" and not rule.get("ports")}
+
+
+def describe_firewall_rule(rule):
+    sources = ", ".join(firewall_rule_sources(rule))
+    return f"{rule.get('label') or '(unnamed)'} | {rule.get('protocol') or '(unknown protocol)'} | ports: {rule.get('ports') or '-'} | sources: {sources}"
+
+
+def approved_public_icmp_rules(settings):
+    legacy = settings.get("public_icmp_rule")
+    labels = settings.get("public_icmp_rules", [legacy] if legacy else [])
+    check(isinstance(labels, list) and all(isinstance(label, str) and label.strip() for label in labels),
+          "public_icmp_rules must be a list of firewall rule names")
+    check(len(set(labels)) == len(labels), "public_icmp_rules contains duplicate firewall rule names")
+    return labels
 
 
 def allows_nodebalancer_port(rules, port):
@@ -89,6 +128,8 @@ def load_credentials(environment, cmd):
         names.update(STORAGE_ADDRESS)
         if cmd in ("register-secrets", "smoke"):
             names.update(BASIC_CREDENTIALS.values())
+        if cmd == "smoke":
+            names.add(TERMINAL_DNS_CREDENTIAL)
         if cmd == "register-secrets":
             names.update(WRITER_CREDENTIALS.values())
         if cmd in ("register-secrets", "smoke", "reconcile", "lookup"):
@@ -173,7 +214,7 @@ def object_storage_host(endpoint, bucket):
 
 
 class Environment:
-    def __init__(self, name):
+    def __init__(self, name, *, tool_directory=None):
         self.name = name
         directory = INFRA / "environments" / name
         self.varfile = directory / "terraform.local.json"
@@ -255,10 +296,13 @@ class Environment:
         self.kubeconfig_path = ROOT / kubeconfig if kubeconfig else self.work / "kubeconfig"
         self.state_path = self.work / "terraform.tfstate"
         self.tf_root = self.work / "terraform-root" if self.backend == "local" else INFRA
-        self.tf = ["terraform", f"-chdir={self.tf_root}"]
-        self.kube = ["kubectl", "--kubeconfig", str(self.kubeconfig_path), "--context", c["context"],
+        tool_suffix = ".exe" if os.name == "nt" else ""
+        terraform, kubectl, helm = (str(tool_directory / (program + tool_suffix)) if tool_directory is not None else program
+                                    for program in ("terraform", "kubectl", "helm"))
+        self.tf = [terraform, f"-chdir={self.tf_root}"]
+        self.kube = [kubectl, "--kubeconfig", str(self.kubeconfig_path), "--context", c["context"],
                      "--namespace", c["namespace"]]
-        self.helm = ["helm", "--kubeconfig", str(self.kubeconfig_path), "--kube-context", c["context"],
+        self.helm = [helm, "--kubeconfig", str(self.kubeconfig_path), "--kube-context", c["context"],
                      "--namespace", c["namespace"]]
         os.environ["TF_DATA_DIR"] = str(self.work / ("terraform-local" if self.backend == "local" else "terraform"))
         check(os.getenv("TF_WORKSPACE", "default") == "default", "use the default workspace")
@@ -321,7 +365,7 @@ class Environment:
         for region, capability in ((t["region"], "Kubernetes"), (t["bucket_region"], "Object Storage")):
             info = api("regions/" + quote(region, safe=""))
             check(info["id"] == region and capability in info["capabilities"], f"{region} lacks {capability}")
-        run(["helm", "lint", "--strict", str(CHART), *self.chart_options(),
+        run([self.helm[0], "lint", "--strict", str(CHART), *self.chart_options(),
              "--kube-version", t["kubernetes_version"]], env=dict(os.environ, KUBECONFIG=str(self.work / "offline")))
         if t.get("existing_cluster_id") is not None:
             self.cluster(t["existing_cluster_id"])
@@ -349,16 +393,14 @@ class Environment:
         check(fw["status"] == "enabled" and (label is None or fw["label"] == label), "expected the approved firewall to be enabled")
         rules = api(scope + "/rules")
         check(rules["inbound_policy"] == "DROP", "firewall must deny inbound traffic by default")
-        for rule in rules["inbound"]:
-            if rule["action"] == "ACCEPT":
-                sources = {ipaddress.ip_network(address, strict=False)
-                           for addresses in rule["addresses"].values() for address in addresses}
-                if any(source.prefixlen == 0 for source in sources):
-                    public_icmp_rule = self.conn.get("public_icmp_rule")
-                    check(public_icmp_rule and public_icmp_rule == rule.get("label")
-                          and rule["protocol"] == "ICMP" and not rule.get("ports")
-                          and {str(source) for source in sources} == {"0.0.0.0/0", "::/0"},
-                          "firewall has an inbound rule accepting all IPv4 or IPv6 sources")
+        public = public_inbound_rules(rules["inbound"])
+        allowed = public_icmp_candidates(public).intersection(approved_public_icmp_rules(self.conn))
+        blocked = [describe_firewall_rule(rule) for rule in public if rule.get("label") not in allowed]
+        if blocked:
+            raise ValueError(f"Firewall {firewall_id} has inbound rules accepting all IPv4 or IPv6 sources:\n"
+                             + "\n".join(f"  {rule}" for rule in blocked)
+                             + "\nOnly approved ICMP rules with unique names are allowed. Restrict the sources "
+                             "of the other rules in Cloud Manager and retry.")
         return rules["inbound"]
 
     def bucket(self):
@@ -837,7 +879,17 @@ class Environment:
             stage = [*args, "--set", "receiverEnabled=false"]
             self.dry_run_chart(stage)
             run(self.helm + ["upgrade", *stage, "--timeout", "10m"])
-        run(self.kube + ["wait", f"{certificate_kind}/{self.release}", "--for=condition=Ready", "--timeout=10m"])
+        try:
+            run(self.kube + ["wait", f"{certificate_kind}/{self.release}", "--for=condition=Ready", "--timeout=10m"])
+        except (subprocess.CalledProcessError, ValueError) as error:
+            try:
+                challenges = self.kubejson("challenges.acme.cert-manager.io")["items"]
+                reasons = [item["status"].get("reason") for item in challenges
+                           if item.get("spec", {}).get("dnsName") == self.conn["ingest_host"] and item.get("status")]
+            except (subprocess.CalledProcessError, ValueError):
+                reasons = []
+            details = "; ".join(dict.fromkeys(reason for reason in reasons if reason))
+            raise ValueError(f"DNS-01 certificate for {self.conn['ingest_host']} is not Ready. {details or str(error)}") from error
         self.check_certificate(self.kubejson(certificate_kind, self.release))
         self.check_secret(self.values["tlsSecret"], {"tls.crt", "tls.key"})
 

@@ -7,4 +7,4 @@ nodeSelector:
 safeScaleDown:
   enabled: true
   mode: checkpoint
-  image: ghcr.io/hyoon2007/collector-drain@sha256:f1af015cc5e247b654a37a759d02908d5681f65ba43b93384d45f2e41c08954e
+  image: ghcr.io/hyoon2007/collector-drain@sha256:4c373477e4eefce8a938394682a51f4f88fe99d03d72e4af4eb9834eef618b0e

@@ -133,7 +133,10 @@ class TestAutoscalingChart(unittest.TestCase):
         sidecar = next(container for container in pod["containers"] if container["name"] == "drain")
         self.assertEqual(init["args"], ["initialize-checkpoint"])
         self.assertEqual(sidecar["args"], ["checkpoint"])
-        self.assertEqual(init["image"], sidecar["image"])
+        expected_image = ("ghcr.io/hyoon2007/collector-drain@"
+                          "sha256:4c373477e4eefce8a938394682a51f4f88fe99d03d72e4af4eb9834eef618b0e")
+        self.assertEqual(init["image"], expected_image)
+        self.assertEqual(sidecar["image"], expected_image)
         self.assertNotIn("archive-reader", {volume["name"] for volume in pod["volumes"]})
         vector = yaml.safe_load(live[("ConfigMap", "collector-config")]["data"]["vector.yaml"])
         self.assertEqual(vector["expire_metrics_secs"], -1)

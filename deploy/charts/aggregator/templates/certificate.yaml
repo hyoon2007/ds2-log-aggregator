@@ -21,6 +21,10 @@ spec:
     solvers:
       - dns01:
           {{- toYaml .dns01 | nindent 10 }}
+        {{- with .dnsZone }}
+        selector:
+          dnsZones: [{{ . | quote }}]
+        {{- end }}
 ---
 {{- end }}
 apiVersion: cert-manager.io/v1

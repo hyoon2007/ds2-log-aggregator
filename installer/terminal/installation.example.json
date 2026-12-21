@@ -6,6 +6,7 @@
   "version": "1.37",
   "namespace": "ds2-collector",
   "worker_type": "g6-standard-4",
+  "control_plane_acl_enabled": true,
   "admin_cidrs": "192.0.2.1/32",
   "pool_label_key": "",
   "pool_label_value": "",
@@ -13,7 +14,8 @@
   "bucket": "ds2-logs",
   "endpoint": "jp-osa-1.linodeobjects.com",
   "host": "logs.example.invalid",
+  "certificate_mode": "manual",
   "firewall_id": "",
   "node_port": "",
-  "public_icmp_rule": ""
+  "public_icmp_rules": []
 }
