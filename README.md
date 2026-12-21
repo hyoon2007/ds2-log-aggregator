@@ -2,12 +2,14 @@
 
 The interactive installer provisions or reuses an LKE cluster and Object Storage bucket, walks you through DNS and TLS, and verifies delivery before you connect DS2. Use the same installation prompts on either platform.
 
-| Installer archive | Run from the extracted folder | Word guides |
-| --- | --- | --- |
-| `ds2-log-aggregator-installer.tar.gz` for macOS and glibc-based Linux | `./install` in a terminal | [한국어](guides/ds2-install-ko-macos-linux.docx), [English](guides/ds2-install-en-macos-linux.docx) |
-| `ds2-log-aggregator-installer-windows-x64.zip` for Windows 11 on Intel or AMD | `.\install.cmd` in PowerShell | [한국어](guides/ds2-install-ko-windows.docx), [English](guides/ds2-install-en-windows.docx) |
+| Platform | Installer download | Run from the extracted folder | Word guide downloads |
+| --- | --- | --- | --- |
+| macOS and glibc-based Linux | [Installer TAR.GZ](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-log-aggregator-installer.tar.gz) | `./install` in a terminal | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-ko-macos-linux.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-en-macos-linux.docx) |
+| Windows 11 x64 preview (Intel or AMD) | [Test ZIP](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-log-aggregator-installer-windows-x64.zip) | `.\install.cmd` in PowerShell | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-ko-windows.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.21.1/ds2-install-en-windows.docx) |
 
-The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. The Windows end-to-end run remains pending. [Windows instructions](README.windows.md)
+Download a matching installer and guide from [release v2026.12.21.1](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.21.1). The release notes list the installer checksums.
+
+The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. End-to-end installation on Windows hardware or a Windows VM remains unverified. [Windows instructions](README.windows.md)
 
 The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. DNS-01 can run manually or automatically via cert-manager. For automatic DNS-01, configure Cloudflare in the installer or supply a preconfigured Issuer or ClusterIssuer for your DNS provider. To request a replacement certificate in manual mode, reopen the completed installation and choose **Renew the manual HTTPS certificate?**.
 
