@@ -30,7 +30,7 @@ For automatic DNS-01, select **Configure Cloudflare DNS** and enter the zone, co
 
 ## Operation and recovery
 
-The integrated installation starts with two collectors and allows KEDA to scale to five. The default targets are 5 authenticated POST requests per second or 3,000,000 gzip bytes per second per collector, measured over two minutes. LKE scales the worker pool separately. One collector is scheduled per worker.
+The integrated installation starts with two collectors and allows KEDA to scale to five. The default targets are 100 authenticated POST requests per second or 3,000,000 gzip bytes per second per collector, measured over two minutes. LKE scales the worker pool separately. One collector is scheduled per worker.
 
 When attaching an existing Cloud Firewall, the installer lists inbound rules that allow all IPv4 or IPv6 sources. Approve each public ICMP rule your organization has authorized. If any other protocol is open to all sources, restrict its source ranges in Cloud Manager before continuing. The installer checks the rules again before provisioning.
 

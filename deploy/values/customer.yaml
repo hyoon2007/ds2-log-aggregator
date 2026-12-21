@@ -29,7 +29,7 @@ autoscaling:
     enabled: true
     minReplicas: 2
     maxReplicas: 5
-    posts: {threshold: 5}
+    posts: {threshold: 100}
     compressedBytes: {threshold: 3000000}
     scaleDown:
       enabled: true
