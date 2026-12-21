@@ -11,7 +11,7 @@ Download a matching installer and guide from [release v2026.12.21.1](https://git
 
 The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. End-to-end installation on Windows hardware or a Windows VM remains unverified. [Windows instructions](README.windows.md)
 
-The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. DNS-01 can run manually or automatically via cert-manager. For automatic DNS-01, configure Cloudflare in the installer or supply a preconfigured Issuer or ClusterIssuer for your DNS provider. To request a replacement certificate in manual mode, reopen the completed installation and choose **Renew the manual HTTPS certificate?**.
+The installer prepares Python 3.12, Terraform 1.9.8, Helm 3.19.0, and kubectl for the selected LKE version. It saves progress in your user directory. The installation is complete when the test POSTs receive HTTP 200 and the saved `.log.gz` records match the test inputs. See [DNS and HTTPS certificates](#dns-and-https-certificates) to choose the certificate mode.
 
 Use matching archives and guide checksums. Maintainers can build both archives from this checkout using Python 3 and internet access:
 
@@ -20,9 +20,25 @@ python3 installer/terminal/package.py
 python3 installer/terminal/package.py --windows
 ```
 
-See the [interactive installer README](installer/terminal/README.md) for the supported flows. The sections below cover the manual CLI and operating settings.
+See the [interactive installer README](installer/terminal/README.md) for the supported flows.
 
-Terraform provisions LKE and Object Storage. Once the Helm `LoadBalancer` Service receives a NodeBalancer IPv4 address, the installer prints the DNS A record to create. The customer's DNS administrator creates the A record. For managed TLS, cert-manager handles the DNS-01 TXT challenge and renews the certificate. A preissued TLS certificate and key can also be supplied for manual TLS.
+## DNS and HTTPS certificates
+
+In either certificate mode, the DNS administrator creates the **A record** that maps the ingestion hostname to the NodeBalancer IPv4 address displayed by the installer. **DNS-01** verifies control of the domain through a TXT record at `_acme-challenge.<hostname>`. [Let’s Encrypt DNS-01 challenge](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)
+
+- **Manual DNS-01.** The installer requests the certificate and displays the TXT name and value. The DNS administrator adds the record and returns to the installer to continue. Before expiry, reopen the completed installation, choose **Renew the manual HTTPS certificate?**, and register the new TXT record when prompted.
+- **Automatic DNS-01 with cert-manager.** cert-manager uses the DNS provider’s API to create and remove the challenge TXT record and manages certificate issuance and renewal.
+
+For automatic DNS-01, choose a setup option in the installer.
+
+| Option | What to prepare and enter |
+| --- | --- |
+| **Configure Cloudflare DNS** | Enter the DNS zone, a Let’s Encrypt contact email, and a Cloudflare API token with DNS Edit and Zone Read access for the zone. You can also provide the name and key of an existing Kubernetes Secret in the collector namespace. The installer creates the namespaced `Issuer` and configures it to use Cloudflare for the TXT challenge. [Cloudflare DNS-01 setup](https://cert-manager.io/docs/configuration/acme/dns01/cloudflare/) |
+| **Use an existing DNS-01 Issuer or ClusterIssuer** | Ask the cluster administrator to prepare a production Let’s Encrypt issuer with a DNS-01 solver for your provider and domain, such as Akamai DNS or Amazon Route 53. Enter only the resource kind and name, for example `ClusterIssuer` and `letsencrypt-dns01`. An `Issuer` must be in the collector namespace. A `ClusterIssuer` is cluster-scoped and can be referenced from multiple namespaces. [Issuer scope](https://cert-manager.io/docs/concepts/issuer/#namespaces), [supported DNS providers](https://cert-manager.io/docs/configuration/acme/dns01/#supported-dns01-providers) |
+
+An `Issuer` or `ClusterIssuer` is a cert-manager resource that specifies the certificate authority and how to authorize domain validation, including the DNS API configuration. If the DNS administrator can edit TXT records but DNS API access is unavailable, choose manual DNS-01.
+
+The following sections cover the manual CLI and operating settings. You can also supply a preissued TLS certificate and key when installing directly through the CLI.
 
 The default for new installations is the `integrated` profile. The NodeBalancer forwards TCP 443 to two NGINX replicas. NGINX reaches Vector and the safe scale-down sidecar through the internal `aggregator-vector` Service. KEDA reads metrics from Prometheus and scales the OpenKruise StatefulSet. [Shared installation values](deploy/values/customer.yaml) · [Operational cautions](#operational-cautions) · [Test results](TEST_RESULTS.en.md)
 
@@ -152,7 +168,7 @@ dig +short "$INGEST_HOST" AAAA
 
 ## 2. Prepare cert-manager and Reloader
 
-Reuse an existing cert-manager installation if the cluster administrator has approved it. For a new installation, choose a cert-manager version compatible with the cluster's Kubernetes version. Match `KUBECONFIG`, `DS2_CONTEXT`, and `DS2_NAMESPACE` with `connection.local.json`. Set the version variables to pinned, reviewed versions.
+The interactive installer prepares cert-manager and Reloader when you choose automatic DNS-01. Use the commands below for a manual CLI setup. Reuse an existing cert-manager installation if the cluster administrator has approved it. For a new installation, choose a version compatible with the cluster's Kubernetes version. Match `KUBECONFIG`, `DS2_CONTEXT`, and `DS2_NAMESPACE` with `connection.local.json`. Set the version variables to pinned, reviewed versions.
 
 ```sh
 helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
@@ -176,7 +192,7 @@ If granting write access to the production DNS zone is difficult, use a CNAME to
 
 ### Test with staging before production issuance
 
-After customer approval, create a separate staging `Issuer` using the same DNS-01 solver. Set `spec.acme.server` to `https://acme-staging-v02.api.letsencrypt.org/directory`. Use separate Secret names for the staging account key and staging certificate. Point the `Certificate` resource's `issuerRef` to the staging Issuer and put an approved test domain in `dnsNames`. For initial issuance, check that the DNS-01 `Challenge` succeeds and the `Certificate` is `Ready`. When testing reissuance with `cmctl renew`, verify that `status.revision` increases. Use the staging certificate for staging tests. [Let’s Encrypt staging](https://letsencrypt.org/docs/staging-environment/) · [cert-manager reissuance](https://cert-manager.io/docs/usage/certificate/#reissuance-triggered-by-user-actions)
+For an approved DNS integration test, create a separate staging `Issuer` and `Certificate` directly in cert-manager. The interactive installer expects a production Let’s Encrypt issuer. Set the staging issuer’s `spec.acme.server` to `https://acme-staging-v02.api.letsencrypt.org/directory` and configure the same DNS-01 solver. Use separate Secret names for the staging account key and staging certificate. Point the `Certificate` resource's `issuerRef` to the staging issuer and put an approved test domain in `dnsNames`. For initial issuance, check that the DNS-01 `Challenge` succeeds and the `Certificate` is `Ready`. When testing reissuance with `cmctl renew`, verify that `status.revision` increases. [Let’s Encrypt staging](https://letsencrypt.org/docs/staging-environment/) · [cert-manager reissuance](https://cert-manager.io/docs/usage/certificate/#reissuance-triggered-by-user-actions)
 
 ```sh
 kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" wait \
