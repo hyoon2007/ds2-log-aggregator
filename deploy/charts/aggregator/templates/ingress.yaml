@@ -78,7 +78,7 @@ spec:
             httpGet: {path: /ready, port: ready}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
-            limits: {cpu: 300m, memory: 256Mi}
+            limits: {cpu: {{ .Values.ingressProxy.cpuLimit | quote }}, memory: 256Mi}
           volumeMounts:
             - {name: config, mountPath: /etc/ds2/nginx, readOnly: true}
             - {name: tls, mountPath: /etc/ds2/tls, readOnly: true}

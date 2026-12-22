@@ -23,14 +23,17 @@ ingressProxy:
   routeTraffic: true
   upstreamProtocol: http
   upstreamTimeoutSeconds: 15
+  upstreamKeepaliveConnections: 128
+  upstreamKeepaliveTimeoutSeconds: 8
+  cpuLimit: "500m"
 autoscaling:
   enabled: true
   keda:
     enabled: true
     minReplicas: 2
     maxReplicas: 5
-    posts: {threshold: 100}
-    compressedBytes: {threshold: 3000000}
+    posts: {threshold: 250}
+    compressedBytes: {threshold: 4700000}
     scaleDown:
       enabled: true
       stabilizationSeconds: 1800
@@ -39,6 +42,8 @@ safeScaleDown:
   enabled: true
   mode: checkpoint
   maxCollectors: 8
+  intakeBacklog: 256
+  cpuLimit: "1500m"
   # collector-drain v0.4.0
   image: ghcr.io/hyoon2007/collector-drain@sha256:4c373477e4eefce8a938394682a51f4f88fe99d03d72e4af4eb9834eef618b0e
 prometheus:

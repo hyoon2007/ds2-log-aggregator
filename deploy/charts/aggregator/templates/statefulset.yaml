@@ -172,7 +172,7 @@ spec:
             periodSeconds: 2
           resources:
             requests: {cpu: 100m, memory: 128Mi}
-            limits: {cpu: "1", memory: 512Mi}
+            limits: {cpu: {{ .Values.safeScaleDown.cpuLimit | quote }}, memory: 512Mi}
           env:
             - {name: DS2_WORKLOAD, value: {{ .Release.Name | quote }}}
             - {name: DS2_PATH, value: {{ .Values.path | quote }}}

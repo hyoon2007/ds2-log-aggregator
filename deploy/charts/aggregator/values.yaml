@@ -30,6 +30,10 @@ ingressProxy:
   # Protocol of the collectors in this release. The client-facing listener uses TLS.
   upstreamProtocol: https
   upstreamTimeoutSeconds: 10
+  # An explicit idle connection pool for internal HTTP. Zero leaves the pool unset.
+  upstreamKeepaliveConnections: 0
+  upstreamKeepaliveTimeoutSeconds: 8
+  cpuLimit: "300m"
 nodeBalancerThrottle: 20
 nodeBalancerTags: []
 nodeSelector: {}
@@ -53,6 +57,7 @@ safeScaleDown:
   maxInflight: 0
   # Checkpoint mode only. Pending TCP connections on the 8443 intake listener.
   intakeBacklog: 128
+  cpuLimit: "1"
   # Checkpoint mode only. Zero uses Vector's native request/decompression limit.
   vectorMaxRequestBytes: 0
 resources:

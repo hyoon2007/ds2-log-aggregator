@@ -138,13 +138,21 @@ class ProxyTemplates(unittest.TestCase):
         self.assertTrue(public["selector"].items() <= nginx["metadata"]["labels"].items())
         config = docs[("ConfigMap", "aggregator-ingress")]["data"]["nginx.conf"]
         self.assertIn("listen 8443 ssl;", config)
-        self.assertIn("proxy_pass http://aggregator-vector:8443;", config)
+        self.assertIn("upstream collector_http {", config)
+        self.assertIn("server aggregator-vector:8443;", config)
+        self.assertIn("keepalive 128 local;", config)
+        self.assertIn("keepalive_timeout 8s;", config)
+        self.assertIn("proxy_pass http://collector_http;", config)
+        self.assertIn("proxy_next_upstream off;", config)
+        self.assertEqual(nginx["spec"]["containers"][0]["resources"]["limits"]["cpu"], "500m")
         vector = docs[("Service", "aggregator-vector")]["spec"]
         self.assertEqual(vector["type"], "ClusterIP")
         self.assertEqual(vector["ports"][0]["targetPort"], "http")
         collectors = docs[("StatefulSet", "aggregator")]["spec"]["template"]
         drain = next(c for c in collectors["spec"]["containers"] if c["name"] == "drain")
         self.assertIn({"name": "DS2_INTAKE_PROTOCOL", "value": "http"}, drain["env"])
+        self.assertIn({"name": "DS2_INTAKE_BACKLOG", "value": "256"}, drain["env"])
+        self.assertEqual(drain["resources"]["limits"]["cpu"], "1500m")
         policy = docs[("NetworkPolicy", "aggregator-intake")]["spec"]
         instance = "app.kubernetes.io/instance"
         self.assertEqual(policy["podSelector"]["matchLabels"], {instance: collectors["metadata"]["labels"][instance]})
@@ -165,6 +173,23 @@ class ProxyTemplates(unittest.TestCase):
         config_name = next(v["configMap"]["name"] for v in deployment["volumes"] if v["name"] == "config")
         nginx = updated[("ConfigMap",config_name)]["data"]["nginx.conf"]
         self.assertIn("proxy_pass http://stream-collectors.default.svc.cluster.local:8443;", nginx)
+
+    def test_connection_pool_follows_the_selected_upstream_protocol(self):
+        settings = (*PROXY, "--set", "ingressProxy.routeTraffic=true,ingressProxy.upstreamKeepaliveConnections=128,"
+                    "ingressProxy.upstream.serviceName=stream-collectors,ingressProxy.upstream.port=8443")
+        for protocol in ("http", "https"):
+            with self.subTest(protocol=protocol):
+                docs = documents(*settings, "--set", f"ingressProxy.upstream.protocol={protocol}")
+                deployment = docs[("Deployment", "aggregator-ingress")]["spec"]["template"]["spec"]
+                config_name = next(v["configMap"]["name"] for v in deployment["volumes"] if v["name"] == "config")
+                config = docs[("ConfigMap", config_name)]["data"]["nginx.conf"]
+                if protocol == "http":
+                    self.assertIn("server stream-collectors.default.svc.cluster.local:8443;", config)
+                    self.assertIn("proxy_pass http://collector_http;", config)
+                else:
+                    self.assertIn("proxy_pass https://stream-collectors.default.svc.cluster.local:8443;", config)
+                    self.assertIn("proxy_ssl_verify on;", config)
+                self.assertEqual("keepalive 128 local;" in config, protocol == "http")
 
     def test_http_intake_cannot_replace_a_direct_tls_listener(self):
         result = render(*PROXY,"--set","ingressProxy.upstreamProtocol=http")

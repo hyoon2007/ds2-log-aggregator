@@ -1,10 +1,19 @@
 {{- define "aggregator.nginxConfig" -}}
-{{- $protocol := default .root.Values.ingressProxy.upstreamProtocol .protocol -}}
+{{- $proxy := .root.Values.ingressProxy -}}
+{{- $protocol := default $proxy.upstreamProtocol .protocol -}}
+{{- $keepalive := and (eq $protocol "http") (gt (int $proxy.upstreamKeepaliveConnections) 0) -}}
 worker_processes 1;
 pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
 events { worker_connections 1024; }
 http {
+  {{- if $keepalive }}
+  upstream collector_http {
+    server {{ .address }};
+    keepalive {{ $proxy.upstreamKeepaliveConnections }} local;
+    keepalive_timeout {{ $proxy.upstreamKeepaliveTimeoutSeconds }}s;
+  }
+  {{- end }}
   log_format delivery '$time_iso8601 status=$status upstream=$upstream_status request_time=$request_time';
   access_log /dev/stdout delivery;
   client_body_temp_path /tmp/client_body;
@@ -25,7 +34,7 @@ http {
     ssl_certificate_key /etc/ds2/tls/tls.key;
     client_max_body_size 0;
     location = {{ .root.Values.path }} {
-      proxy_pass {{ $protocol }}://{{ .address }};
+      proxy_pass {{ $protocol }}://{{ ternary "collector_http" .address $keepalive }};
       proxy_http_version 1.1;
       proxy_set_header Connection "";
       proxy_set_header Host $host;

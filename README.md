@@ -4,10 +4,10 @@ The interactive installer provisions or reuses an LKE cluster and Object Storage
 
 | Platform | Installer download | Run from the extracted folder | Word guide downloads |
 | --- | --- | --- | --- |
-| macOS and glibc-based Linux | [Installer TAR.GZ](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-log-aggregator-installer.tar.gz) | `./install` in a terminal | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-install-ko-macos-linux.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-install-en-macos-linux.docx) |
-| Windows 11 x64 test build (Intel or AMD) | [Test ZIP](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-log-aggregator-installer-windows-x64.zip) | `.\install.cmd` in PowerShell | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-install-ko-windows.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22/ds2-install-en-windows.docx) |
+| macOS and glibc-based Linux | [Installer TAR.GZ](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-log-aggregator-installer.tar.gz) | `./install` in a terminal | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-install-ko-macos-linux.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-install-en-macos-linux.docx) |
+| Windows 11 x64 test build (Intel or AMD) | [Test ZIP](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-log-aggregator-installer-windows-x64.zip) | `.\install.cmd` in PowerShell | [한국어](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-install-ko-windows.docx), [English](https://github.com/hyoon2007/ds2-log-aggregator/releases/download/v2026.12.22.1/ds2-install-en-windows.docx) |
 
-Use the matching Word guide and installer from this release. Both installers use the 100 POSTs/s target per collector pod. [Release v2026.12.22](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.22)
+Use the v2026.12.22.1 installer with the matching Word guide. The installer uses the performance defaults described below. [Release v2026.12.22.1](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.22.1)
 
 The Windows test build uses native Windows tools and needs no WSL. Package integrity, shared installer tests, and the isolated receiver and storage path were checked. End-to-end installation on Windows hardware or a Windows VM remains unverified. [Windows instructions](README.windows.md)
 
@@ -46,6 +46,8 @@ DS2 connects to NGINX over public HTTPS on TCP 443. In the customer installer an
 | Collector storage | One `200Gi` PVC per pod, with up to `160GiB` for Vector's disk buffer. |
 | Prometheus | One pod requests `500m` CPU and `1Gi` memory, uses a `20Gi` PVC, and scrapes every 15 seconds. Retention uses the first of two thresholds, 14 days or 16 GiB (`16GB` in the flag). The size calculation includes the write-ahead log and current data chunks. [Prometheus storage](https://prometheus.io/docs/prometheus/latest/storage/#operational-aspects) |
 | Initial PVC capacity | `2 × 200Gi + 20Gi = 420Gi`. Collector PVCs persist after scale-down and incur charges until removed. |
+
+The design peak is **1,000 POSTs/s total**. The [isolated performance results](#isolated-performance-results) cover single-pod capacity and a separate two-to-four-pod scale-up trial.
 
 CPU and memory requests are used for pod placement. Account for NGINX, KEDA, OpenKruise, LKE system pods, and optional add-ons when checking each node's allocatable capacity. Grafana is managed separately. Use actual DS2 POST rates, record sizes, and disk buffer growth when sizing for peak traffic and storage outages. [Kubernetes node allocatable capacity](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/#node-allocatable) · [Vector disk buffering](https://vector.dev/docs/architecture/buffering-model/)
 
@@ -315,7 +317,7 @@ If several operators need access without port forwarding, route the customer's V
 
 ## Check autoscaling and Prometheus
 
-KEDA uses two-minute averages of authenticated POSTs and gzip bytes received. The chart defaults per collector pod are 100 POSTs/s and 3,000,000 gzip bytes/s. Either metric can request more pods. [Customer Helm values](deploy/values/customer.yaml) · [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
+KEDA uses two-minute averages of authenticated POSTs and gzip bytes received. The customer defaults per collector pod are **250 POSTs/s** and **4,700,000 gzip bytes/s (4.7 MB/s)**. Either metric can request more pods. [Customer Helm values](deploy/values/customer.yaml) · [KEDA ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/)
 
 When a required metric query is unavailable, the Horizontal Pod Autoscaler (HPA) skips scale-down. It uses a 30-minute scale-down stabilization window and allows at most one pod removal per 180 seconds. OpenKruise marks the selected collector pod unready and holds deletion until the sidecar confirms delivery and an empty buffer. The LKE autoscaler keeps the worker node while that collector pod remains on it. [Kubernetes HPA](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#algorithm-details)
 
@@ -326,16 +328,36 @@ kubectl --context "$DS2_CONTEXT" -n "$DS2_NAMESPACE" port-forward --address 127.
 
 In the local Prometheus UI, inspect `up{job="ds2-collectors"}`, `ds2_collector_draining`, and `rate(ds2_intake_compressed_bytes_total[2m])`. If storage failures or count mismatches block scale-down, inspect the sidecar logs and the Prometheus alert reason. Retain the PVC while reconciling the archive. [Open Prometheus](http://127.0.0.1:9090)
 
+### Isolated performance results
+
+The December 2026 trials used synthetic gzip requests of about 18.6 kB and Shared CPU 8 GB workers. Both used HTTPS to NGINX and internal HTTP to the collectors.
+
+| Trial | Load and HTTP result | Object Storage verification |
+| --- | --- | --- |
+| Single collector pod | **600 POSTs/s** for 10 minutes. All 360,000 requests returned HTTP 200. | All 6,480,000 log lines matched the inputs. |
+| KEDA scale-up from two to four collector pods | **1,000 POSTs/s total** for 10 minutes. All 600,000 requests returned HTTP 200. The third pod was Ready at 87 seconds and the fourth at 139 seconds. All four served traffic by 155 seconds. | All 10,800,000 log lines matched the inputs. |
+
+Both trials recorded zero HTTP 503s and zero missing, duplicate, or changed lines at the rates shown. The scale-up trial used four available workers and a private NGINX endpoint. Validate the public NodeBalancer path and worker provisioning time in the [pre-production load test](#pre-production-load-test).
+
+The customer profile uses the intake settings from these trials. Reproduce the tests under customer traffic before production.
+
+| Setting | Customer installer default | Helm value |
+| --- | --- | --- |
+| Internal HTTP idle connections per NGINX worker | 128 connections with an 8-second idle timeout | `ingressProxy.upstreamKeepaliveConnections`, `ingressProxy.upstreamKeepaliveTimeoutSeconds` |
+| Collector TCP 8443 listen backlog | 256 | `safeScaleDown.intakeBacklog` |
+| NGINX container CPU limit | 500m | `ingressProxy.cpuLimit` |
+| Safe scale-down sidecar CPU limit | 1.5 vCPU (1500m) | `safeScaleDown.cpuLimit` |
+
+Vector uses a 5-second or 50,000,000-byte batch and allows up to five S3 PUT requests per second with two concurrent requests per collector pod.
+
 ### Starting targets to validate before production
 
-Validate the chart defaults of **100 POSTs/s** and **3 MB/s of gzip data** per pod before production. An isolated trial with one collector pod on a Shared CPU 8 GB worker handled 200 POSTs/s for 10 minutes using requests averaging 17.1 kB after gzip compression. The POST target is half that tested request rate. At the same request size, `100 × 17,100` gives `1,710,000 gzip bytes/s`, a separate byte-target candidate. Use the customer's measured compressed request sizes to decide whether to test that candidate.
-
-At a sustained peak of 1,000 POSTs/s, five ready pods need to handle 200 POSTs/s each with an even traffic split. With four serving pods, the requirement rises to 250 POSTs/s each. Short bursts may pass before a two-minute average triggers a scale-up, and a new LKE worker and collector can take several minutes to become ready. Confirm how many pods need to be ready before the peak.
+At 18.6 kB per gzip POST, 250 POSTs/s is about 4.65 MB/s of compressed data per pod. At 1,000 POSTs/s, four ready pods average 250 POSTs/s each with an even split. Use the customer's compressed request sizes, traffic split, and bursts to check both targets and decide how many collectors should be ready before peak traffic.
 
 ### Pre-production load test
 
 1. **Prepare the test.** From outside LKE, send authenticated gzip requests through the public HTTPS endpoint of an isolated deployment. Match the planned NodeBalancer settings, Helm profile, worker type, and Object Storage setup. Use test records with unique IDs and the expected DS2 mix of request sizes and connection reuse.
-2. **Check scale-up and bursts.** Start with two ready collector pods and the chart defaults. Vary the POST rate and gzip size separately to check that each target can drive scale-up. Hold each step for at least two minutes and record when HPA requests more pods and when the new pods start accepting requests. Repeat from two ready pods using the expected DS2 bursts and delivery interval. To evaluate the alternative byte target, set `autoscaling.keda.compressedBytes.threshold` to `1710000` in the test release and repeat the check.
+2. **Check scale-up and bursts.** Start with two ready collector pods and the chart defaults. Vary the POST rate and gzip size separately to check that each target can drive scale-up. Hold each step through the two-minute metric window and record when HPA requests more pods and when the new pods start accepting requests. Repeat using the expected DS2 bursts and delivery interval. Measure worker provisioning separately by starting with two workers and allowing the LKE node pool to scale.
 3. **Check peak capacity.** Start with five ready pods and send 1,000 POSTs/s for at least 10 minutes, or longer if the expected peak lasts longer. If the service must carry peak traffic after losing one pod, repeat with four ready pods. Record the actual send rate, per-pod traffic, HTTP 200s, 503s, timeouts, and p95 response time. Agree on the acceptable error rate and latency before the test.
 4. **Verify storage and decide.** Compare the IDs and content of the stored `.log.gz` records with what was sent. Report missing, duplicate, and changed records alongside the HTTP results. Check S3 PUT errors and confirm the disk buffer returns to its pre-test level. Use the results to confirm the targets and decide how many pods must be ready before directing customer traffic to the deployment.
 
@@ -376,10 +398,15 @@ kubectl --context "$DS2_CONTEXT" -n "$DRAIN_NAMESPACE" get pod "$DRAIN_POD" \
 
 ## Local validation results
 
+### Release `v2026.12.22.1`
+
+- Both packages passed Helm lint and rendering on Kubernetes 1.36 and 1.37 in both certificate modes. The rendered manifests use the customer autoscaling, connection reuse, listen backlog and CPU defaults. The pinned NGINX 1.30 image passed its configuration check. All 71 deployment and installer tests passed.
+- The four Word guides list the SHA-256 for their matching archive. The Windows 11 x64 ZIP is a test build pending end-to-end validation on Windows hardware or a VM. [Release notes](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.22.1)
+
 ### Release `v2026.12.22`
 
 - Both packages passed Helm lint and rendering on Kubernetes 1.36 and 1.37 in manual and automatic certificate modes. The rendered KEDA targets were 100 POSTs/s and 3,000,000 gzip bytes/s per pod, with a range of two to five pods. All 70 shared installer and deployment tests passed.
-- Windows 11 x64 remains a test build pending end-to-end validation. Validate the new target with the [pre-production load test](#pre-production-load-test) before applying it to a running deployment. [Release validation notes](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.22)
+- Windows 11 x64 remains a test build pending end-to-end validation. Validate the installed thresholds with the [pre-production load test](#pre-production-load-test) before applying them to a running deployment. [Release validation notes](https://github.com/hyoon2007/ds2-log-aggregator/releases/tag/v2026.12.22)
 
 ### Release `v2026.12.21.2`
 

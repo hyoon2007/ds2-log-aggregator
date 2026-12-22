@@ -30,7 +30,9 @@ For automatic DNS-01, select **Configure Cloudflare DNS** and enter the zone, co
 
 ## Operation and recovery
 
-The integrated installation starts with two collectors and allows KEDA to scale to five. The default targets are 100 authenticated POST requests per second or 3,000,000 gzip bytes per second per collector, measured over two minutes. LKE scales the worker pool separately. One collector is scheduled per worker.
+The integrated installation starts with two collector pods and allows KEDA to scale to five. The per-pod targets are 250 authenticated POSTs/s and 4,700,000 gzip bytes/s (4.7 MB/s), measured over two minutes. Either metric can request more pods. LKE scales the worker pool separately. One collector pod is scheduled per worker.
+
+NGINX keeps up to 128 idle internal HTTP connections per NGINX worker for eight seconds. The collector TCP 8443 listen backlog is 256. The CPU limits are 500m for NGINX and 1500m for the safe scale-down sidecar. Vector batches by 5 seconds or 50 MB and allows 5 S3 PUT requests per second with up to 2 concurrent PUTs per collector pod.
 
 When attaching an existing Cloud Firewall, the installer lists inbound rules that allow all IPv4 or IPv6 sources. Approve each public ICMP rule your organization has authorized. If any other protocol is open to all sources, restrict its source ranges in Cloud Manager before continuing. The installer checks the rules again before provisioning.
 
